@@ -24,9 +24,25 @@ The boot check needs `qemu-system-arm` with the `ast2500-evb` machine
 and its TMP105 model. The test harness was developed with QEMU 11.1.2.
 It checks the component images and package manifest, starts from an
 isolated copy of `image-bmc` with no network backend and captures UART5.
-A pass requires the OpenBMC guest to report **both** 31 °C and 42 °C
-through the kernel hwmon interface and the D-Bus temperature service.
-An independent Linux boot with a test initramfs cannot pass this test.
+The check requires three successful FIT hash checks in U-Boot and a
+complete temperature cycle through both Linux hwmon and OpenBMC D-Bus.
+QEMU sets the sensor to 31, 42, 20, 0, −5, 65 and finally 31 °C. The
+test waits for both interfaces to agree before each change. It rejects
+reported systemd startup and dependency failures during the test.
+
+To test persistence across two simulated power cuts, run
+
+```sh
+python3 -B "$layer/tools/bootcheck.py" --power-cycle "$deploy"
+```
+
+This runs the full sequence on three separate QEMU boots using one
+temporary writable copy. Each boot must report the same machine ID and
+a new boot ID in systemd's serial login metadata. The test checks that
+the guest has written to the 4 MiB overlay and that every byte outside
+it still matches the original image after each boot. It deletes the
+copy on exit and never opens the deployed image for writing. These
+simulated restarts do not exercise the motherboard's host power lines.
 
 Run the following checks without a completed image. The sensor test uses
 Bash, curl, tar, sha256sum and a C++23 compiler. It fetches four source

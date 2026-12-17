@@ -15,7 +15,9 @@ import sizecheck
 
 PACKAGES = {'epycd8-lab', 'entity-manager', 'dbus-sensors', 'phosphor-pid-control',
             'x86-power-control', 'bmcweb', 'obmc-ikvm'}
-FAILURES = (b'Kernel panic', b'Bad Data CRC', b'Bad FIT', b'Verification failed')
+FAILURES = (b'Kernel panic', b'Bad Data CRC', b'Bad FIT', b'Verification failed',
+            b'Failed to start ', b'Dependency failed for ')
+TEMPERATURES = (31, 42, 20, 0, -5, 65, 31)
 
 
 def check_deploy(deploy):
@@ -76,66 +78,120 @@ def exercise(control, serial):
         device, = [item for item in qmp(stream, 'qom-list', path=base)
                    if item['type'] == 'child<tmp105>']
         sensor = dict(path=base + '/' + device['name'], property='temperature')
-        for degrees in (31, 42):
+        for step, degrees in enumerate(TEMPERATURES):
             qmp(stream, 'qom-set', **sensor, value=degrees * 1000)
             if qmp(stream, 'qom-get', **sensor) != degrees * 1000:
                 raise RuntimeError('Virtual sensor injection failed')
-            if degrees == 31:
+            if step == 0:
                 qmp(stream, 'cont')
                 boot = wait_reading(serial, degrees, 240)
+                if boot.count(b'Verifying Hash Integrity ... sha256+ OK') != 3:
+                    raise RuntimeError('Expected verified kernel, ramdisk and device tree')
                 if not all(marker in boot for marker in (b'U-Boot 2019.04', b'FIT Image at 20080000',
                                                         b'Linux version', b'EPYCD8_OPENBMC_LAB')):
                     raise RuntimeError('Missing OpenBMC boot milestones')
             else:
                 wait_reading(serial, degrees, 25)
-    return {'qemu': version, 'hwmon_and_dbus_celsius': [31, 42]}
+    return {'qemu': version, 'hwmon_and_dbus_celsius': list(TEMPERATURES)}
+
+
+def _run_vm(work, *, persistent=False):
+    drive = 'file=flash,format=raw,if=mtd'
+    if not persistent:
+        drive += ',snapshot=on'
+    ctl, ctl_guest = socket.socketpair()
+    console, console_guest = socket.socketpair()
+    with ctl, ctl_guest, console, console_guest:
+        args = ['qemu-system-arm', '-M', 'ast2500-evb,fmc-model=mx25l25635e',
+                '-m', '256M', '-accel', 'tcg', '-S', '-display', 'none',
+                '-nic', 'none', '-no-reboot', '-no-user-config', '-monitor', 'none',
+                '-chardev', f'socket,id=ctl,fd={ctl_guest.fileno()}',
+                '-mon', 'chardev=ctl,mode=control',
+                '-chardev', f'socket,id=uart,fd={console_guest.fileno()},logfile=serial.log',
+                '-serial', 'chardev:uart',
+                '-drive', drive]
+        with subprocess.Popen(args, cwd=work, stdin=subprocess.DEVNULL,
+                              pass_fds=(ctl_guest.fileno(), console_guest.fileno())) as proc:
+            ctl_guest.close()
+            console_guest.close()
+            try:
+                return exercise(ctl, console)
+            except Exception:
+                log = work / 'serial.log'
+                if log.exists():
+                    import sys
+                    print(log.read_bytes()[-2400:].decode(errors='replace'), file=sys.stderr)
+                raise
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=4)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
 
 
 def boot(raw):
     with tempfile.TemporaryDirectory(prefix='epycd8-') as tmp:
         work = Path(tmp)
         (work / 'flash').write_bytes(raw)
-        ctl, ctl_guest = socket.socketpair()
-        console, console_guest = socket.socketpair()
-        with ctl, ctl_guest, console, console_guest:
-            args = ['qemu-system-arm', '-M', 'ast2500-evb,fmc-model=mx25l25635e',
-                    '-m', '256M', '-accel', 'tcg', '-S', '-display', 'none',
-                    '-nic', 'none', '-no-reboot', '-no-user-config', '-monitor', 'none',
-                    '-chardev', f'socket,id=ctl,fd={ctl_guest.fileno()}',
-                    '-mon', 'chardev=ctl,mode=control',
-                    '-chardev', f'socket,id=uart,fd={console_guest.fileno()},logfile=serial.log',
-                    '-serial', 'chardev:uart',
-                    '-drive', 'file=flash,format=raw,if=mtd,snapshot=on']
-            with subprocess.Popen(args, cwd=work, stdin=subprocess.DEVNULL,
-                                  pass_fds=(ctl_guest.fileno(), console_guest.fileno())) as proc:
-                ctl_guest.close()
-                console_guest.close()
-                try:
-                    return exercise(ctl, console)
-                except Exception:
-                    log = work / 'serial.log'
-                    if log.exists():
-                        import sys
-                        print(log.read_bytes()[-2400:].decode(errors='replace'), file=sys.stderr)
-                    raise
-                finally:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=4)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+        return _run_vm(work)
+
+
+def power_cycle(raw):
+    """Restart QEMU twice with the same private flash, including the guest's writes."""
+    start = sizecheck.layout()['partitions']['rwfs']['offset_bytes']
+    results = []
+    machine = None
+    boot_ids = set()
+    with tempfile.TemporaryDirectory(prefix='epycd8-cycle-') as tmp:
+        work = Path(tmp)
+        flash = work / 'flash'
+        flash.write_bytes(raw)
+        for _ in range(3):
+            result = _run_vm(work, persistent=True)
+            current = flash.read_bytes()
+            if len(current) != len(raw) or current[:start] != raw[:start]:
+                raise RuntimeError('Unexpected flash change outside rwfs')
+            if current == raw:
+                raise RuntimeError('Guest left no persistent data in rwfs')
+            # The serial login prompt includes systemd machine and boot IDs.
+            # Require a new boot of the same guest without storing the IDs.
+            log = work / 'serial.log'
+            ids = set(re.findall(rb';machineid=([0-9a-f]{32});bootid=([0-9a-f]{32});',
+                                 log.read_bytes()))
+            log.unlink()
+            if len(ids) != 1:
+                raise RuntimeError('Missing or inconsistent guest identity')
+            guest, boot_id = ids.pop()
+            if machine is not None and guest != machine:
+                raise RuntimeError('Machine ID did not persist')
+            if boot_id in boot_ids:
+                raise RuntimeError('Repeated boot ID')
+            machine = guest
+            boot_ids.add(boot_id)
+            result['rwfs_sha256'] = hashlib.sha256(current[start:]).hexdigest()
+            results.append(result)
+    return {'boots': results, 'machine_id_preserved': True, 'distinct_boot_ids': True,
+            'only_rwfs_changed': True}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('deploy', type=Path)
-    deploy = parser.parse_args().deploy
+    parser.add_argument('--power-cycle', action='store_true',
+                        help='Test three boots with one disposable writable flash copy')
+    args = parser.parse_args()
+    deploy = args.deploy
     report = check_deploy(deploy)
     raw = (deploy / 'image-bmc').read_bytes()
     if hashlib.sha256(raw).hexdigest() != report['image']['sha256']:
         raise ValueError('Image changed after verification')
-    report['boot'] = boot(raw)
-    report['result'] = 'OpenBMC QEMU temperature check passed'
+    if args.power_cycle:
+        report['power_cycle'] = power_cycle(raw)
+        report['result'] = 'OpenBMC QEMU power cycle and temperature checks passed'
+    else:
+        report['boot'] = boot(raw)
+        report['result'] = 'OpenBMC QEMU temperature check passed'
     report['physical_hardware_tested'] = False
     print(json.dumps(report, indent=2))
 
