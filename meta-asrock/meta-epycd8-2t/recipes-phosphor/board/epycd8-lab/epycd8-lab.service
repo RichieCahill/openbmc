@@ -1,0 +1,15 @@
+[Unit]
+Description=EPYCD8-2T QEMU temperature check
+After=dbus.service
+
+[Service]
+Type=simple
+ExecStart=@LIBEXECDIR@/epycd8-lab
+StandardOutput=journal+console
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

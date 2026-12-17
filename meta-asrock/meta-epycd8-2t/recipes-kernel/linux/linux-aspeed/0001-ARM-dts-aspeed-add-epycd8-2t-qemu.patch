@@ -1,0 +1,85 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] ARM: dts: aspeed: add the EPYCD8-2T QEMU target
+
+Use the AST2500 SoC definition, the OpenBMC 32 MiB flash layout and
+the virtual temperature fixture from QEMU. Leave the host flash,
+network, fan controller and GPIO lines unavailable. This machine is
+for the emulator while the real motherboard routing is unverified.
+
+Upstream-Status: Inappropriate [local emulator fixture]
+---
+ arch/arm/boot/dts/aspeed/Makefile                  |  1 +
+ .../dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts     | 53 ++++++++++++++++++++++
+ 2 files changed, 54 insertions(+)
+
+diff --git a/arch/arm/boot/dts/aspeed/Makefile b/arch/arm/boot/dts/aspeed/Makefile
+index d0d8991..aaba7b8 100644
+--- a/arch/arm/boot/dts/aspeed/Makefile
++++ b/arch/arm/boot/dts/aspeed/Makefile
+@@ -12,6 +12,7 @@ dtb-$(CONFIG_ARCH_ASPEED) += \
+ 	aspeed-bmc-asrock-altrad8.dtb \
+ 	aspeed-bmc-asrock-e3c246d4i.dtb \
+ 	aspeed-bmc-asrock-e3c256d4i.dtb \
++	aspeed-bmc-asrock-epycd8-2t.dtb \
+ 	aspeed-bmc-asrock-paul-ipmi-card.dtb \
+ 	aspeed-bmc-asrock-romed8hm3.dtb \
+ 	aspeed-bmc-asrock-spc621d8hm3.dtb \
+diff --git a/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+new file mode 100644
+index 0000000..6b0f791
+--- /dev/null
++++ b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/dts-v1/;
++
++#include "aspeed-g5.dtsi"
++
++/ {
++	model = "ASRock EPYCD8-2T BMC (QEMU only)";
++	compatible = "asrock,epycd8-2t-bmc-qemu", "aspeed,ast2500";
++
++	chosen {
++		stdout-path = &uart5;
++		bootargs = "console=ttyS4,115200 earlycon";
++	};
++
++	memory@80000000 {
++		reg = <0x80000000 0x10000000>;
++	};
++};
++
++/* OpenBMC's 32 MiB static layout on the emulated BMC flash only. */
++&fmc {
++	status = "okay";
++
++	flash@0 {
++		status = "okay";
++		m25p,fast-read;
++		label = "bmc";
++#include "openbmc-flash-layout.dtsi"
++	};
++};
++
++/* No physical button pass-through, power or reset lines are verified. */
++&gpio {
++	status = "disabled";
++};
++
++&uart5 {
++	status = "okay";
++};
++
++&rtc {
++	status = "okay";
++};
++
++/* QEMU ast2500-evb models a TMP105 with an LM75-compatible interface. */
++&i2c7 {
++	status = "okay";
++
++	temperature-sensor@4d {
++		compatible = "national,lm75a";
++		reg = <0x4d>;
++	};
++};

@@ -1,0 +1,14 @@
+{
+    "Exposes": [
+        {
+            "Address": "0x4d",
+            "Bus": 7,
+            "Name": "QEMU_TMP105",
+            "PowerState": "Always",
+            "Type": "LM75A"
+        }
+    ],
+    "Name": "EPYCD8_2T_QEMU",
+    "Probe": "TRUE",
+    "Type": "Board"
+}

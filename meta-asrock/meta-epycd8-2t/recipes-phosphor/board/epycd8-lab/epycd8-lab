@@ -1,0 +1,22 @@
+#!/bin/sh
+# Emit changes only. Both the Linux hwmon driver and the OpenBMC D-Bus
+# provider must observe the virtual input before the test can succeed.
+set -eu
+model=$(tr -d '\000' </proc/device-tree/model)
+[ "$model" = 'ASRock EPYCD8-2T BMC (QEMU only)' ] || exit 1
+echo EPYCD8_OPENBMC_LAB
+last=''
+while :; do
+    for path in /sys/bus/i2c/devices/7-004d/hwmon/hwmon*/temp1_input; do
+        [ -r "$path" ] || continue
+        raw=$(cat "$path") || continue
+        value=$(busctl --timeout=3s get-property xyz.openbmc_project.HwmonTempSensor \
+            /xyz/openbmc_project/sensors/temperature/QEMU_TMP105 \
+            xyz.openbmc_project.Sensor.Value Value 2>/dev/null) || continue
+        if [ "$last" != "$raw $value" ]; then
+            echo "EPYCD8_TEMP $raw $value"
+            last="$raw $value"
+        fi
+    done
+    sleep 1
+done
