@@ -6,6 +6,10 @@ This experimental machine models an AST2500 with 256 MiB of RAM and
 The EVB bootloader, memory initialization and peripheral routing have
 not been validated on an EPYCD8-2T. No ASRock firmware file is required.
 
+The default build is offline. The [network lab](#network-lab) adds an
+emulated Ethernet interface, authenticated Redfish over HTTPS and signed
+updates of the BMC itself. Both builds keep host controls disabled.
+
 ## Build and test
 
 Use a Linux build host with the [OpenBMC prerequisites](../../README.md).
@@ -59,7 +63,7 @@ To check a compiled device tree separately, run
 `bash "$layer/recipes-kernel/linux/check-dtb.sh" "$dtb" "$kernel_config"`
 with `fdtget` installed. The kernel configuration argument is optional.
 
-## What is enabled
+## Offline profile
 
 - The only active sensor is QEMU's TMP105 at I²C bus 7, address `0x4d`.
   The Linux LM75A driver, Entity Manager and dbus-sensors use one static
@@ -72,6 +76,112 @@ with `fdtget` installed. The kernel configuration argument is optional.
   video capture and USB gadget paths disabled. This profile omits the
   web dashboard, virtual media and external IPMI. It produces a static
   flash image without a firmware-update archive.
+
+## Network lab
+
+The opt-in build uses the AST2500 EVB's first Ethernet MAC and DHCP.
+QEMU forwards a random port on `127.0.0.1` to guest TCP 443 and restricts
+outbound traffic. The test has no remote host argument. It never connects
+to a physical BMC or changes a host firewall. QEMU can warn that the second
+MAC has no peer. It stays disabled in Linux.
+
+Use Redfish for the BMC version, Ethernet status, virtual temperature,
+firmware inventory and BMC updates. The browser dashboard, SSH, network
+IPMI, remote KVM, physical sensors, PWM and host power/reset are unavailable.
+The real board's management port, PHY, pin routing and MAC provisioning
+still need independent verification.
+
+### Build a pair of signed versions
+
+Start at the checkout root in a fresh shell. Generate an RSA key once in
+a private directory outside the checkout. Keep the private key out of
+source control, downloads and deployed images. Future updates must use the
+same key as the installed lab image. Keep its public half independently
+of the firmware to be verified. Use an isolated lab key for this test.
+
+```bash
+layer="$PWD/meta-asrock/meta-epycd8-2t"
+lab=$(mktemp -d "$HOME/epycd8-lab.XXXXXXXX")
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$lab/NetworkLab.priv"
+chmod 600 "$lab/NetworkLab.priv"
+openssl pkey -in "$lab/NetworkLab.priv" -pubout -out "$lab/NetworkLab.pem"
+. setup epycd8-2t "$lab/build"
+for version in 1.0.0-lab1 1.0.1-lab2; do
+    cat >conf/network.conf <<EOF
+EPYCD8_NETWORK = "1"
+SIGNING_KEY = "$lab/NetworkLab.priv"
+VERSION_ID:pn-os-release = "$version"
+EOF
+    bitbake -R conf/network.conf obmc-phosphor-image || break
+    cp -a tmp/deploy/images/epycd8-2t "$lab/$version"
+done
+```
+
+The updater requires the machine name `epycd8-2t`, BMC purpose and valid
+signatures. The build rejects the published OpenBMC development key.
+Use the signed split `.static.mtd.tar`. The 32 MiB raw flash exceeds the
+30 MiB HTTP limit. ASRock ZIPs, motherboard BIOS updates, full-chip
+images and replacements for the writable partition are unsupported.
+
+### Try the API and test an upgrade
+
+The host needs Python 3, OpenSSL, `unsquashfs`, `mkfs.jffs2` and
+`qemu-system-arm` with user networking. Curl is useful for manual requests.
+
+```bash
+first="$lab/1.0.0-lab1"
+key="$lab/NetworkLab.pem"
+update="$lab/1.0.1-lab2/obmc-phosphor-image-epycd8-2t.static.mtd.tar"
+bash "$layer/recipes-kernel/linux/check-dtb.sh" --network "$first/aspeed-bmc-asrock-epycd8-2t.dtb"
+python3 -B "$layer/tools/updatecheck.py" "$update" "$key"
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --update "$update"
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --update "$update" --reject-test
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --serve
+```
+
+Each run gets an independent temporary copy of the flash. Both root and
+`labadmin` are locked in the distributed filesystem. The harness provisions
+only `labadmin` in a private, root-owned JFFS2 overlay and generates a
+per-VM TLS certificate. It keeps the NOR cleanmarkers needed for a clean
+remount. The original deploy directory remains unchanged.
+
+With `--serve`, run the printed curl command in another terminal. It uses
+the verified certificate and an owner-only credential file. Change the
+path in that command to explore the following resources.
+
+- `/redfish/v1/Managers/bmc` reports the running firmware version.
+- `/redfish/v1/Managers/bmc/EthernetInterfaces/eth0` reports link and address.
+- `/redfish/v1/Chassis/EPYCD8_2T_QEMU/Sensors` lists the simulated sensor.
+- `/redfish/v1/UpdateService` advertises the upload URI and firmware inventory.
+
+Stop the VM with Ctrl-C. Its writable state and credentials are temporary.
+Combine `--serve` with `--update` to inspect the upgraded VM.
+
+### How installation works
+
+1. The harness verifies the signed archive against the supplied public key,
+   checks the partition limits, and confirms that anonymous access to
+   UpdateService returns HTTP 401.
+2. It sends a multipart HTTPS POST to the advertised `MultipartHttpPushUri`.
+   The `UpdateFile` part contains the tar. The JSON `UpdateParameters` part
+   targets `/redfish/v1/Managers/bmc` with `@Redfish.OperationApplyTime`
+   set to `OnReset`.
+3. HTTP 202 starts a task. Poll its `@odata.id` for `Completed` and `OK`.
+   The updater verifies signatures and stages the complete set in RAM.
+   A BMC `Manager.Reset` with `GracefulRestart` triggers the shutdown
+   script to program and verify each partition. The signed empty
+   `image-rwfs` leaves the writable filesystem intact.
+4. After reboot the test verifies the same certificate and login, DHCP,
+   the new version in both Manager and firmware inventory, the shutdown
+   confirmation and the signed partition bytes. The rejection test damages
+   one signature in memory, requires a failed task and checks that reboot
+   leaves the original version and partition contents intact.
+
+This is single-bank flash. Staging a complete set protects against an
+incomplete copy in RAM. A power cut during programming can still leave
+the BMC unbootable. There is no automatic rollback or anti-downgrade
+policy. These checks cover an already running OpenBMC installation.
+They do not provide a migration path from the vendor firmware.
 
 ## Flash limits
 

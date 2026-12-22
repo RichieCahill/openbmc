@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Exercise HTTPS management and a signed upgrade on a disposable AST2500 VM."""
+import argparse
+import base64
+import hashlib
+import http.client
+import io
+import json
+from pathlib import Path
+import secrets
+import shlex
+import socket
+import ssl
+import subprocess
+import tarfile
+import tempfile
+import time
+
+import bootcheck
+import sizecheck
+import updatecheck
+
+
+HOST = '127.0.0.1'
+MANAGER = '/redfish/v1/Managers/bmc'
+UPDATE = '/redfish/v1/UpdateService'
+TAR = 'obmc-phosphor-image-epycd8-2t.static.mtd.tar'
+
+
+def provision(deploy, work):
+    """Keep credentials out of the read-only image, command line and log."""
+    report = bootcheck.check_deploy(deploy)
+    if report['partitions']['rwfs']['size_bytes']:
+        raise ValueError('Expected a blank writable partition')
+    cow = work / 'root/cow/etc'
+    https = cow / 'ssl/certs/https'
+    https.mkdir(parents=True)
+    # Host umask may be 077. Non-root daemons must still traverse /etc.
+    for directory in (work / 'root', work / 'root/cow', cow, cow / 'ssl', https.parent, https):
+        directory.chmod(0o755)
+    password = secrets.token_urlsafe(18)
+    password_hash = subprocess.check_output(
+        ['openssl', 'passwd', '-6', '-stdin'], input=password.encode() + b'\n').strip()
+    shadow = subprocess.check_output(
+        ['unsquashfs', '-cat', deploy / 'image-rofs', 'etc/shadow'])
+    locked = set()
+    lines = []
+    for entry in shadow.splitlines():
+        fields = entry.split(b':')
+        if fields[0] in (b'root', b'labadmin'):
+            if not fields[1].startswith((b'!', b'*')):
+                raise ValueError('Unexpected unlocked account in image')
+            locked.add(fields[0])
+            if fields[0] == b'labadmin':
+                fields[1:3] = [password_hash, b'19400']
+        lines.append(b':'.join(fields))
+    if locked != {b'root', b'labadmin'}:
+        raise ValueError('Expected a network lab image with locked accounts')
+    (cow / 'shadow').write_bytes(b'\n'.join(lines) + b'\n')
+    (cow / 'shadow').chmod(0o600)
+    cert = work / 'cert.pem'
+    server = https / 'server.pem'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec',
+                    '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+                    '-days', '2', '-subj', '/CN=localhost',
+                    '-addext', f'subjectAltName=IP:{HOST}', '-keyout', server,
+                    '-out', cert], check=True, stderr=subprocess.PIPE)
+    with server.open('ab') as stream:
+        stream.write(cert.read_bytes())
+    server.chmod(0o600)
+    # NOR needs in-band cleanmarkers for JFFS2 summary scans on remount.
+    subprocess.run(['mkfs.jffs2', '-r', 'root', '-o', 'overlay', '-l', '-e', '0x10000',
+                    '-s', '0x1000', '-f', '-U'], check=True, cwd=work)
+    overlay = (work / 'overlay').read_bytes()
+    rwfs = sizecheck.layout()['partitions']['rwfs']
+    if len(overlay) > rwfs['capacity_bytes']:
+        raise ValueError('Provisioning overlay exceeds rwfs')
+    raw = (deploy / 'image-bmc').read_bytes()
+    if hashlib.sha256(raw).hexdigest() != report['image']['sha256']:
+        raise ValueError('Image changed after verification')
+    (work / 'flash').write_bytes(raw)
+    with (work / 'flash').open('r+b') as flash:
+        flash.seek(rwfs['offset_bytes'])
+        flash.write(overlay)
+    return password
+
+
+def start(work, port):
+    return subprocess.Popen([
+        'qemu-system-arm', '-M', 'ast2500-evb,fmc-model=mx25l25635e',
+        '-m', '256M', '-accel', 'tcg', '-display', 'none', '-no-user-config',
+        '-monitor', 'none', '-serial', 'file:serial.log',
+        '-nic', f'user,restrict=on,ipv6=off,hostfwd=tcp:{HOST}:{port}-:443',
+        '-drive', 'file=flash,format=raw,if=mtd'], cwd=work)
+
+
+class Client:
+    """Only connect to our VM. Never follow redirects or use a proxy."""
+
+    def __init__(self, work, port, password):
+        self.port = port
+        self.context = ssl.create_default_context(cafile=str(work / 'cert.pem'))
+        self.auth = 'Basic ' + base64.b64encode(f'labadmin:{password}'.encode()).decode()
+
+    def request(self, path, body=None, content_type='application/json', auth=True):
+        headers = {'Accept': 'application/json'}
+        if auth:
+            headers['Authorization'] = self.auth
+        if body is not None:
+            headers['Content-Type'] = content_type
+        conn = http.client.HTTPSConnection(HOST, self.port, context=self.context,
+                                           timeout=180 if body else 12)
+        try:
+            conn.request('POST' if body is not None else 'GET', path, body, headers)
+            response = conn.getresponse()
+            data = response.read()
+            return response.status, json.loads(data) if data else {}
+        finally:
+            conn.close()
+
+    def get(self, path):
+        status, data = self.request(path)
+        if status != 200:
+            raise RuntimeError(f'GET {path} returned HTTP {status}')
+        return data
+
+    def upload(self, service, archive):
+        path = service['MultipartHttpPushUri']
+        if path != UPDATE + '/update-multipart':
+            raise ValueError('Unexpected Redfish upload path')
+        boundary = secrets.token_hex(20)
+        params = {'Targets': [MANAGER], '@Redfish.OperationApplyTime': 'OnReset'}
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="UpdateParameters"\r\n'
+                f'Content-Type: application/json\r\n\r\n{json.dumps(params)}\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="UpdateFile"; '
+                f'filename="{TAR}"\r\nContent-Type: application/octet-stream\r\n\r\n').encode()
+        body += archive + f'\r\n--{boundary}--\r\n'.encode()
+        if len(body) > min(service['MaxImageSizeBytes'], updatecheck.MAX_BYTES):
+            raise ValueError('Multipart body exceeds the transfer limit')
+        return self.request(path, body, f'multipart/form-data; boundary={boundary}')
+
+
+def wait_boot(vm, work, client, version, reboot=False):
+    deadline = time.monotonic() + 360
+    console = work / 'serial.log'
+    while time.monotonic() < deadline:
+        if vm.poll() is not None:
+            raise RuntimeError('QEMU exited before Redfish was ready')
+        log = console.read_bytes() if console.exists() else b''
+        for failure in (*bootcheck.FAILURES, b'Flash update failed', b'kernel BUG'):
+            if failure in log:
+                raise RuntimeError(f'Guest reported {failure.decode()}')
+        if log.count(b'EPYCD8_OPENBMC_LAB') >= (2 if reboot else 1):
+            try:
+                status, manager = client.request(MANAGER)
+            except ssl.SSLCertVerificationError:
+                raise
+            except (OSError, http.client.HTTPException):
+                status = 0
+            if status in (401, 403):
+                raise RuntimeError('Redfish rejected the provisioned administrator')
+            if status == 200 and manager.get('FirmwareVersion'):
+                if manager['FirmwareVersion'] != version:
+                    raise RuntimeError(f'Unexpected running version {manager["FirmwareVersion"]}')
+                return log
+        time.sleep(2)
+    raise TimeoutError(f'No authenticated Redfish response from {version}')
+
+
+def inspect_manager(client, version):
+    if client.request(UPDATE, auth=False)[0] != 401:
+        raise RuntimeError('Expected HTTP 401 for an anonymous management request')
+    nic = client.get(MANAGER + '/EthernetInterfaces/eth0')
+    if nic.get('LinkStatus') != 'LinkUp' or not any(
+            addr.get('AddressOrigin') == 'DHCP' and addr.get('Address')
+            for addr in nic['IPv4Addresses']):
+        raise RuntimeError('Missing Ethernet link or DHCP lease')
+    service = client.get(UPDATE)
+    if service.get('ServiceEnabled') is not True:
+        raise RuntimeError('Update service disabled')
+    inventory = client.get(service['FirmwareInventory']['@odata.id'])
+    for member in inventory['Members']:
+        entry = client.get(member['@odata.id'])
+        if entry.get('Version') == version and entry.get('Updateable') is True:
+            return service
+    raise RuntimeError('Running firmware missing from updateable inventory')
+
+
+def check_task(client, response, reject):
+    status, task = response
+    if status != 202 or not task.get('@odata.id', '').startswith('/redfish/v1/TaskService/Tasks/'):
+        raise RuntimeError(f'Expected an asynchronous task, received HTTP {status}')
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        task = client.get(task['@odata.id'])
+        state = task['TaskState']
+        if state not in ('New', 'Pending', 'Running', 'Starting'):
+            if reject and state == 'Exception' and any(
+                    m['MessageId'].endswith('.TaskAborted') for m in task.get('Messages', [])):
+                return
+            if not reject and state == 'Completed' and task.get('TaskStatus') == 'OK':
+                return
+            raise RuntimeError(f'Unexpected update outcome {state} ({task.get("TaskStatus")})')
+        time.sleep(2)
+    raise TimeoutError('Firmware task did not finish')
+
+
+def read_bundle(path, key):
+    report = updatecheck.check(path, key)
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != report['sha256']:
+        raise ValueError('Update changed after verification')
+    return report['version'], raw
+
+
+def compare_partitions(raw, archive):
+    parts = sizecheck.layout()['partitions']
+    with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as tar:
+        for part in ('u-boot', 'kernel', 'rofs'):
+            offset = parts[part]['offset_bytes']
+            expected = tar.extractfile('image-' + part).read()
+            if raw[offset:offset + len(expected)] != expected:
+                raise ValueError(f'{part} differs from the signed update')
+
+
+def exercise(client, work, vm, version, service, target, reject):
+    new_version, archive = target
+    if new_version == version:
+        raise ValueError('Choose a distinct target firmware version')
+    if reject:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as tar:
+            offset = tar.getmember('image-rofs.sig').offset_data
+        damaged = bytearray(archive)
+        damaged[offset] ^= 1
+        archive = bytes(damaged)
+    check_task(client, client.upload(service, archive), reject)
+    status, _ = client.request(MANAGER + '/Actions/Manager.Reset',
+                               b'{"ResetType":"GracefulRestart"}')
+    if status not in (200, 202, 204):
+        raise RuntimeError(f'BMC restart returned HTTP {status}')
+    expected = version if reject else new_version
+    log = wait_boot(vm, work, client, expected, reboot=True)
+    inspect_manager(client, expected)
+    if reject:
+        if b'Pinging watchdog with args' in log or b'Flash update completed.' in log:
+            raise RuntimeError('Update attempted after rejection')
+    else:
+        if b'Flash update completed.' not in log:
+            raise RuntimeError('Missing shutdown flash confirmation')
+        compare_partitions((work / 'flash').read_bytes(), archive)
+    return expected
+
+
+def serve(work, port, password):
+    # The temporary directory is owner-only. Never print a reusable credential.
+    config = work / 'curl.conf'
+    config.write_text(f'user = "labadmin:{password}"\n')
+    config.chmod(0o600)
+    print('Temporary VM ready. Try this in another terminal, then press Ctrl-C here to stop.')
+    print(shlex.join(['curl', '--noproxy', '*', '--cacert', str(work / 'cert.pem'),
+                      '--config', str(config), f'https://{HOST}:{port}{MANAGER}']), flush=True)
+
+
+def run(deploy, key, update=None, reject=False, interactive=False):
+    version, original = read_bundle(deploy / TAR, key)
+    target = read_bundle(update, key) if update else None
+    with tempfile.TemporaryDirectory(prefix='epycd8-redfish-') as folder:
+        work = Path(folder)
+        password = provision(deploy, work)
+        compare_partitions((work / 'flash').read_bytes(), original)
+        with socket.socket() as listener:
+            listener.bind((HOST, 0))
+            port = listener.getsockname()[1]
+        client = Client(work, port, password)
+        vm = start(work, port)
+        try:
+            wait_boot(vm, work, client, version)
+            service = inspect_manager(client, version)
+            result = {'initial_version': version, 'verified_https': True,
+                      'anonymous_status': 401, 'dhcp': True, 'physical_hardware_tested': False}
+            if target:
+                result['after_reboot'] = exercise(client, work, vm, version, service, target, reject)
+                if reject:
+                    compare_partitions((work / 'flash').read_bytes(), original)
+                result['update'] = 'invalid signature rejected' if reject else 'signed update applied'
+            if interactive:
+                serve(work, port, password)
+                try:
+                    vm.wait()
+                except KeyboardInterrupt:
+                    pass
+            return result
+        finally:
+            if vm.poll() is None:
+                vm.terminate()
+                try:
+                    vm.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    vm.kill()
+                    vm.wait()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('deploy', type=Path, help='network-enabled source deployment directory')
+    parser.add_argument('trusted_key', type=Path, help='independently obtained RSA public key')
+    parser.add_argument('--update', type=Path, help='signed .static.mtd.tar for a different version')
+    parser.add_argument('--reject-test', action='store_true', help='damage a signature in the VM test')
+    parser.add_argument('--serve', action='store_true', help='keep the loopback VM running until Ctrl-C')
+    args = parser.parse_args()
+    if args.reject_test and not args.update:
+        parser.error('--reject-test requires --update')
+    print(json.dumps(run(args.deploy, args.trusted_key, args.update, args.reject_test, args.serve),
+                     indent=2))

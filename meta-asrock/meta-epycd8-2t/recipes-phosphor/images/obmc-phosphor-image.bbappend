@@ -10,8 +10,24 @@ IMAGE_FEATURES:remove:epycd8-2t = " \
 # Select the PID controller directly to avoid pulling in a second fan stack.
 IMAGE_INSTALL:append:epycd8-2t = " phosphor-pid-control epycd8-lab"
 
-# No firmware update archive and no use of the public development signing key.
-IMAGE_FSTYPES:remove:epycd8-2t = "mtd-static-tar mtd-static-alltar"
+# The BMC updater accepts the signed partition tar. The raw 32 MiB image
+# exceeds bmcweb's transfer limit and is never an update payload here.
+IMAGE_FSTYPES:remove:epycd8-2t = "mtd-static-alltar ${@'mtd-static-tar' if d.getVar('EPYCD8_NETWORK') != '1' else ''}"
+IMAGE_INSTALL:append:epycd8-2t = "${@' phosphor-software-manager-updater phosphor-software-manager-version' if d.getVar('EPYCD8_NETWORK') == '1' else ''}"
+
+# Provision a password only in the private, writable overlay. Never ship
+# a shared login in the network-enabled factory image or the update.
+EPYCD8_USERS = "usermod -p '!' root; useradd -M -s /sbin/nologin -G priv-admin,redfish,web labadmin;"
+EXTRA_USERS_PARAMS:append:epycd8-2t = "${@' ' + d.getVar('EPYCD8_USERS') if d.getVar('EPYCD8_NETWORK') == '1' else ''}"
+
+python __anonymous() {
+    if d.getVar('MACHINE') == 'epycd8-2t' and d.getVar('EPYCD8_NETWORK') == '1':
+        key = d.getVar('SIGNING_KEY') or ''
+        if (d.getVar('INSECURE_KEY') == 'True' or d.getVar('SIGNING_PUBLIC_KEY')
+                or not os.path.isabs(key) or not os.path.isfile(key)):
+            bb.fatal('The EPYCD8 network lab requires an explicit private SIGNING_KEY file')
+        d.appendVarFlag('do_generate_static_tar', 'file-checksums', ' %s:True' % key)
+}
 
 # Run after package installation. A mask installed by a package can cause
 # another package's systemctl enable to fail, depending on install order.
@@ -24,6 +40,9 @@ epycd8_mask_backends() {
         xyz.openbmc_project.Chassis.Control.Power@.service \
         xyz.openbmc_project.Chassis.Control.Power@0.service \
         chassis-system-reset.service bmcweb.socket bmcweb.service; do
+        case "$unit" in
+            bmcweb.*) [ "${EPYCD8_NETWORK}" != 1 ] || continue ;;
+        esac
         # Power@0 also has a direct sysinit.target.wants symlink.
         ln -sfn /dev/null "$units/$unit"
         [ "$(readlink "$units/$unit")" = /dev/null ] || bbfatal "Failed to mask $unit"

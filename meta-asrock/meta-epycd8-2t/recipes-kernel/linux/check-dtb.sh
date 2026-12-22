@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Check compiled artifacts independently of the BitBake work directory.
 set -euo pipefail
+network=0
+if [[ ${1-} == --network ]]; then
+    network=1
+    shift
+fi
 if (( $# < 1 || $# > 2 )); then
-    echo "Usage: $0 aspeed-bmc-asrock-epycd8-2t.dtb [kernel.config]" >&2
+    echo "Usage: $0 [--network] aspeed-bmc-asrock-epycd8-2t.dtb [kernel.config]" >&2
     exit 2
 fi
 dtb=$1
@@ -44,8 +49,19 @@ rofs 4c0000 1740000
 rwfs 1c00000 400000
 PARTITIONS
 
+mac0=/ahb/ethernet@1e660000
+if (( network )); then
+    expect s "$mac0" status okay
+    expect s "$mac0" pinctrl-names default
+    pins=/ahb/apb/syscon@1e6e2000/pinctrl
+    rgmii=$(fdtget -t x "$dtb" "$pins/rgmii1_default" phandle)
+    mdio=$(fdtget -t x "$dtb" "$pins/mdio1_default" phandle)
+    expect x "$mac0" pinctrl-0 "$rgmii $mdio"
+else
+    expect s "$mac0" status disabled
+fi
 for device in "$fmc"/flash@{1,2} /ahb/spi@{1e630000,1e631000} \
-        /ahb/ethernet@{1e660000,1e680000} /ahb/usb-vhub@1e6a0000 \
+        /ahb/ethernet@1e680000 /ahb/usb-vhub@1e6a0000 \
         /ahb/apb/{gpio@1e780000,sgpio@1e780200,pwm-tacho-controller@1e786000} \
         /ahb/apb/{adc@1e6e9000,video@1e700000,display@1e6e6000}; do
     expect s "$device" status disabled
@@ -69,6 +85,9 @@ expect s "$sensor_bus/temperature-sensor@4d" compatible national,lm75a
 expect x "$sensor_bus/temperature-sensor@4d" reg 4d
 
 if (( $# == 2 )); then
+    if (( network )); then
+        grep -Fqx CONFIG_FTGMAC100=y "$2"
+    fi
     for option in MACH_ASPEED_G5 SERIAL_8250_CONSOLE MTD_OF_PARTS MTD_SPI_NOR \
                   SPI_ASPEED_SMC SQUASHFS JFFS2_FS RD_XZ I2C_ASPEED HWMON SENSORS_LM75 IO_URING; do
         grep -Fqx "CONFIG_${option}=y" "$2" || {

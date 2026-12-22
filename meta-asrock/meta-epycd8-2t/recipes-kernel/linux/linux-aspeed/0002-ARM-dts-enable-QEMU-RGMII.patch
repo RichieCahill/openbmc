@@ -1,0 +1,26 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] ARM: dts: Enable the first emulated AST2500 Ethernet MAC
+
+Use QEMU's EVB RGMII and MDIO pins. Leave MAC1 and host GPIO disabled.
+
+Upstream-Status: Inappropriate [local emulator fixture]
+---
+ arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+--- a/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
++++ b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+@@ -42,6 +42,12 @@
+ 	status = "okay";
+ };
+ 
++&mac0 {
++	status = "okay";
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_rgmii1_default &pinctrl_mdio1_default>;
++};
++
+ /* QEMU ast2500-evb models a TMP105 with an LM75-compatible interface. */
+ &i2c7 {
+ 	status = "okay";

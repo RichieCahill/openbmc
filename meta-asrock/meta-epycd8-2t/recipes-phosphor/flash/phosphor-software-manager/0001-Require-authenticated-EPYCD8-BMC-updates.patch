@@ -1,0 +1,84 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] Require signed BMC updates for this machine in every mode
+
+Reject missing machine identity, unrelated firmware and unsuccessful
+signature checks even outside field mode. A static image has a signed
+empty image-rwfs. Verify its empty digest without a zero-length mmap.
+
+Upstream-Status: Inappropriate [local static layout and update policy]
+---
+diff --git a/bmc/activation.cpp b/bmc/activation.cpp
+--- a/bmc/activation.cpp
++++ b/bmc/activation.cpp
+@@ -95,12 +95,8 @@
+             using InvalidSignatureErr = sdbusplus::error::xyz::openbmc_project::
+                 software::version::InvalidSignature;
+             report<InvalidSignatureErr>();
+-            // Stop the activation process, if fieldMode is enabled.
+-            if (parent.control::FieldMode::fieldModeEnabled())
+-            {
+-                return softwareServer::Activation::activation(
+-                    softwareServer::Activation::Activations::Failed);
+-            }
++            return softwareServer::Activation::activation(
++                softwareServer::Activation::Activations::Failed);
+         }
+ #endif
+ 
+diff --git a/bmc/image_verify.cpp b/bmc/image_verify.cpp
+--- a/bmc/image_verify.cpp
++++ b/bmc/image_verify.cpp
+@@ -528,14 +528,18 @@
+               "ERROR_MSG", ec.message());
+         elog<InternalFailure>();
+     }
+-    auto dataPtr = mapFile(file, size);
+-
+-    result = EVP_DigestVerifyUpdate(verifyCtx.get(), dataPtr(), size);
+-    if (result <= 0)
+-    {
+-        error("Error ({RC}) occurred during EVP_DigestVerifyUpdate", "RC",
+-              ERR_get_error());
+-        elog<InternalFailure>();
++    // The static layout signs an empty image-rwfs.
++    if (size != 0)
++    {
++        auto dataPtr = mapFile(file, size);
++
++        result = EVP_DigestVerifyUpdate(verifyCtx.get(), dataPtr(), size);
++        if (result <= 0)
++        {
++            error("Error ({RC}) occurred during EVP_DigestVerifyUpdate", "RC",
++                  ERR_get_error());
++            elog<InternalFailure>();
++        }
+     }
+ 
+     // Verify the data with signature.
+diff --git a/bmc/update_manager.cpp b/bmc/update_manager.cpp
+--- a/bmc/update_manager.cpp
++++ b/bmc/update_manager.cpp
+@@ -135,10 +135,12 @@
+     }
+     else
+     {
+-        warning("No machine name in Manifest file");
++        error("No machine name in Manifest file");
++        processImageFailed(image, id);
+         report<SoftwareErrors::ImageFailure>(
+             ImageFail::FAIL("MANIFEST is missing machine name"),
+             ImageFail::PATH(manifestPath.string().c_str()));
++        co_return;
+     }
+ 
+     // Get purpose
+@@ -162,7 +164,8 @@
+     }
+     auto purpose = convertedPurpose.value_or(Version::VersionPurpose::Unknown);
+ 
+-    if (!verifyImagePurpose(purpose, itemUpdater.type))
++    if (purpose != Version::VersionPurpose::BMC ||
++        !verifyImagePurpose(purpose, itemUpdater.type))
+     {
+         error("Purpose ({PURPOSE}) is not supported", "PURPOSE", purpose);
+         processImageFailed(image, id);

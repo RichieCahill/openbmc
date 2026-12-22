@@ -1,0 +1,143 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] Stage complete partition sets for the single-flash lab
+
+Reject full-chip replacements and preserve the writable filesystem. Check
+each copy and publish the complete set only when all copies succeed. The
+matching shutdown scripts read /run/initramfs/pending/image-*.
+
+Upstream-Status: Inappropriate [local static layout and update policy]
+---
+diff --git a/bmc/activation.cpp b/bmc/activation.cpp
+--- a/bmc/activation.cpp
++++ b/bmc/activation.cpp
+@@ -143,12 +143,23 @@
+ 
+         activationProgress->progress(10);
+ 
+-        parent.freeSpace(*this);
+-
+         // Enable systemd signals
+         Activation::subscribeToSystemdSignals();
+ 
+-        flashWrite();
++        try
++        {
++            flashWrite();
++        }
++        catch (const fs::filesystem_error& e)
++        {
++            error("Could not stage BMC update: {ERROR}", "ERROR", e.what());
++            activationBlocksTransition.reset();
++            activationProgress.reset();
++            unsubscribeFromSystemdSignals();
++            return softwareServer::Activation::activation(
++                softwareServer::Activation::Activations::Failed);
++        }
++        parent.freeSpace(*this);
+ 
+ #if defined UBIFS_LAYOUT || defined MMC_LAYOUT
+ 
+diff --git a/bmc/item_updater.cpp b/bmc/item_updater.cpp
+--- a/bmc/item_updater.cpp
++++ b/bmc/item_updater.cpp
+@@ -583,20 +583,23 @@
+ ItemUpdater::ActivationStatus ItemUpdater::validateSquashFSImage(
+     const std::string& filePath)
+ {
+-    bool valid = true;
+-
+-    // Record the images which are being updated
+-    // First check for the fullimage, then check for images with partitions
+-    imageUpdateList.push_back(bmcFullImages);
+-    valid = checkImage(filePath, imageUpdateList);
+-    if (!valid)
+-    {
+-        imageUpdateList.clear();
+-        imageUpdateList.assign(bmcImages.begin(), bmcImages.end());
+-        valid = checkImage(filePath, imageUpdateList);
+-        if (!valid)
+-        {
+-            error("Failed to find the needed BMC images.");
++    imageUpdateList.assign(bmcImages.begin(), bmcImages.end());
++    const auto dir = fs::path(filePath);
++    std::error_code ec;
++    if (!checkImage(filePath, imageUpdateList) ||
++        fs::exists(dir / bmcFullImages, ec) || ec ||
++        fs::file_size(dir / "image-rwfs", ec) != 0 || ec)
++    {
++        error("Expected a split BMC update with an empty image-rwfs");
++        return ItemUpdater::ActivationStatus::invalid;
++    }
++
++    for (const auto& part : bmcImages)
++    {
++        if (part != "image-rwfs" &&
++            (fs::file_size(dir / part, ec) == 0 || ec))
++        {
++            error("Empty or unreadable partition: {PART}", "PART", part);
+             return ItemUpdater::ActivationStatus::invalid;
+         }
+     }
+diff --git a/bmc/static/flash.cpp b/bmc/static/flash.cpp
+--- a/bmc/static/flash.cpp
++++ b/bmc/static/flash.cpp
+@@ -5,6 +5,7 @@
+ #include "activation.hpp"
+ #include "images.hpp"
+ #include "item_updater.hpp"
++#include "software_utils.hpp"
+ 
+ #include <phosphor-logging/lg2.hpp>
+ 
+@@ -45,25 +46,20 @@
+         return;
+     }
+ #endif
+-    // For static layout code update, just put images in /run/initramfs.
+-    // It expects user to trigger a reboot and an updater script will program
+-    // the image to flash during reboot.
+-    fs::path uploadDir(IMG_UPLOAD_DIR);
+-    fs::path toPath(PATH_INITRAMFS);
+-
+-    for (const auto& bmcImage : parent.imageUpdateList)
++    // Only a complete, signed partition set may be visible at shutdown.
++    // Renaming within /run publishes all four files in one operation.
++    // A second upload cannot overwrite an already staged directory.
++    const fs::path dir(PATH_INITRAMFS);
++    const auto source = fs::path(IMG_UPLOAD_DIR) / versionId;
++    const auto staging = dir / ".staging";
++    fs::remove_all(staging);
++    fs::create_directory(staging);
++    phosphor::software::utils::RemovablePath cleanup(staging);
++    for (const auto& part : bmcImages)
+     {
+-        std::error_code ec;
+-        fs::copy_file(uploadDir / versionId / bmcImage, toPath / bmcImage,
+-                      fs::copy_options::overwrite_existing, ec);
++        fs::copy_file(source / part, staging / part);
+     }
+-    for (const auto& optionalImaage : getOptionalImages())
+-    {
+-        std::error_code ec;
+-        fs::copy_file(uploadDir / versionId / optionalImaage,
+-                      toPath / optionalImaage,
+-                      fs::copy_options::overwrite_existing, ec);
+-    }
++    fs::rename(staging, dir / "pending");
+ }
+ 
+ void Activation::onStateChanges([[maybe_unused]] sdbusplus::message_t& msg)
+diff --git a/bmc/update_manager.cpp b/bmc/update_manager.cpp
+--- a/bmc/update_manager.cpp
++++ b/bmc/update_manager.cpp
+@@ -216,6 +216,10 @@
+     if (applyTime == ApplyTimeIntf::RequestedApplyTimes::Immediate ||
+         applyTime == ApplyTimeIntf::RequestedApplyTimes::OnReset)
+     {
++        // Static activation verifies and stages synchronously. Release the
++        // extracted tar on either outcome, including signature failures,
++        // while retaining the task and version objects for Redfish.
++        tmpDirToRemove.path = imageDirPath;
+         itemUpdater.requestActivation(id);
+     }
+ 
