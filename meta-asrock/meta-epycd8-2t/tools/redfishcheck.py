@@ -18,6 +18,8 @@ import tarfile
 import tempfile
 import time
 
+import boardcheck
+import boardprovision
 import bootcheck
 import ethernet
 import ethernet_static
@@ -94,27 +96,37 @@ def provision(deploy, work, password, eeprom=None, static_ip=False):
     return mac
 
 
-def start(work, port, qmp_fd=None):
+def start(work, port, qmp_fd=None, ipmi_port=None, kcs_fd=None):
+    forwards = f'hostfwd=tcp:{HOST}:{port}-:443'
+    restriction = 'on'
+    if ipmi_port is not None:
+        boardcheck.require_loopback()
+        restriction = 'off'
+        forwards += f',hostfwd=udp:{HOST}:{ipmi_port}-:623'
     monitor = [] if qmp_fd is None else [
         '-S', '-chardev', f'socket,id=panel,fd={qmp_fd}',
         '-mon', 'chardev=panel,mode=control']
+    if kcs_fd is not None:
+        monitor.extend(['-chardev', f'socket,id=kcs,fd={kcs_fd}',
+                        '-qtest', 'chardev:kcs', '-qtest-log', '/dev/null'])
     return subprocess.Popen([
         'qemu-system-arm', '-M', 'ast2500-evb,fmc-model=mx25l25635e',
         '-m', '256M', '-accel', 'tcg', '-display', 'none', '-no-user-config',
         '-monitor', 'none', '-serial', 'file:serial.log',
         *monitor, *ethernet.qemu_args(work),
-        '-nic', f'user,restrict=on,ipv6=off,hostfwd=tcp:{HOST}:{port}-:443',
+        '-nic', f'user,restrict={restriction},ipv6=off,{forwards}',
         '-drive', 'file=flash,format=raw,if=mtd'], cwd=work,
-        pass_fds=() if qmp_fd is None else (qmp_fd,))
+        pass_fds=tuple(fd for fd in (qmp_fd, kcs_fd) if fd is not None))
 
 
 class Client:
     """Only connect to our VM. Never follow redirects or use a proxy."""
 
-    def __init__(self, work, port, password):
+    def __init__(self, work, port, password, username='labadmin'):
+        self.username = username
         self.port = port
         self.context = ssl.create_default_context(cafile=str(work / 'cert.pem'))
-        self.auth = 'Basic ' + base64.b64encode(f'labadmin:{password}'.encode()).decode()
+        self.auth = 'Basic ' + base64.b64encode(f'{username}:{password}'.encode()).decode()
 
     def request(self, path, body=None, content_type='application/json', auth=True):
         headers = {'Accept': 'application/json'}
@@ -208,9 +220,16 @@ def check_task(client, response, reject):
     status, task = response
     if status != 202 or not task.get('@odata.id', '').startswith('/redfish/v1/TaskService/Tasks/'):
         raise RuntimeError(f'Expected an asynchronous task, received HTTP {status}')
+    path = task['@odata.id']
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
-        task = client.get(task['@odata.id'])
+        # A busy emulated CPU may be checking the upload. Retry only the
+        # read of this exact task, never an upload or a reset.
+        try:
+            task = client.get(path)
+        except TimeoutError:
+            time.sleep(2)
+            continue
         state = task['TaskState']
         if state not in ('New', 'Pending', 'Running', 'Starting'):
             if reject and state == 'Exception' and any(
@@ -297,13 +316,13 @@ def exercise(client, work, vm, version, service, target, reject, profile_test, m
     return {'after_reboot': expected, 'partitions': actions, 'update': 'signed update applied'}
 
 
-def serve(work, port, password, full=False):
+def serve(work, port, password, full=False, username='labadmin'):
     # The temporary directory is owner-only. Never print a reusable credential.
     config = work / 'curl.conf'
-    config.write_text(f'user = "labadmin:{password}"\n')
+    config.write_text(f'user = "{username}:{password}"\n')
     config.chmod(0o600)
     if full:
-        print(f'Open https://{HOST}:{port}/ and sign in as labadmin.')
+        print(f'Open https://{HOST}:{port}/ and sign in as {username}.')
         print(f'The temporary password is in {config} and the certificate is {work / "cert.pem"}.')
         fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert((work / 'cert.pem').read_text())).hexdigest()
         print(f'VM certificate SHA-256 {fingerprint}')
@@ -314,37 +333,68 @@ def serve(work, port, password, full=False):
 
 def run(deploy, key, update=None, reject=False, interactive=False, full=False,
         profile_test=False, save_login=None, login=None, *, eeprom=None, static_ip=False,
-        panel=False):
+        panel=False, board=False):
+    if board:
+        if login or save_login or static_ip or eeprom not in (None, 'valid'):
+            raise ValueError('The board profile requires fresh provisioning and a valid EEPROM')
+        panel, eeprom = True, 'valid'
     full = full or panel
-    profile = 'panel' if panel else ('full' if full else 'network')
+    profile = 'board' if board else 'panel' if panel else ('full' if full else 'network')
     version, original = read_bundle(deploy / TAR, key, profile)
     other = 'network' if full else 'full'
     target = read_bundle(update, key, other if profile_test else profile) if update else None
     binding = hashlib.sha256(original).hexdigest()
-    password = labidentity.load(login, binding) if login else secrets.token_urlsafe(18)
     with tempfile.TemporaryDirectory(prefix='epycd8-redfish-') as folder, ExitStack() as stack:
         work = Path(folder)
-        mac = provision(deploy, work, password, eeprom, static_ip)
+        ipmi_port = None
+        browser = None
+        username = 'labadmin'
+        if board:
+            if interactive:
+                browser = stack.enter_context(boardcheck.browser_listener())
+            boardcheck.isolate()
+            username = boardprovision.ADMIN
+            password, mac = boardcheck.prepare(deploy / TAR, key, work, original)
+            ipmi_password = boardcheck.ipmi_password()
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+                datagram.bind((HOST, 0))
+                ipmi_port = datagram.getsockname()[1]
+        else:
+            password = labidentity.load(login, binding) if login else secrets.token_urlsafe(18)
+            mac = provision(deploy, work, password, eeprom, static_ip)
         compare_partitions((work / 'flash').read_bytes(), original)
         if full:
-            fullcheck.check_units(deploy / 'image-rofs')
+            # Inspect the verified archives, even if deploy contains stale symlinks.
+            bundles = [original]
             if target and not profile_test:
-                with tarfile.open(fileobj=io.BytesIO(target[1]), mode='r:') as tar:
-                    rofs = work / 'target-rofs'
+                bundles.append(target[1])
+            for bundle in bundles:
+                with tarfile.open(fileobj=io.BytesIO(bundle), mode='r:') as tar:
+                    rofs = work / 'signed-rofs'
                     rofs.write_bytes(tar.extractfile('image-rofs').read())
-                    fullcheck.check_units(rofs)
+                    fullcheck.check_units(rofs, board)
+                    rofs.unlink()
         with socket.socket() as listener:
             listener.bind((HOST, 0))
             port = listener.getsockname()[1]
-        client = Client(work, port, password)
-        stream = None
+        client = Client(work, port, password, username)
+        stream = kcs = kcs_port = None
+        if board:
+            host, kcs_port = socket.socketpair()
+            stack.enter_context(host)
+            stack.enter_context(kcs_port)
+            host.settimeout(5)
+            kcs = stack.enter_context(host.makefile('rwb', buffering=0))
         if panel:
             ctl, guest = socket.socketpair()
             stack.enter_context(ctl)
             ctl.settimeout(10)
             stream = stack.enter_context(ctl.makefile('rwb', buffering=0))
             with guest:
-                vm = start(work, port, guest.fileno())
+                vm = start(work, port, guest.fileno(), ipmi_port,
+                           kcs_port.fileno() if board else None)
+                if board:
+                    kcs_port.close()
         else:
             vm = start(work, port)
         try:
@@ -365,21 +415,28 @@ def run(deploy, key, update=None, reject=False, interactive=False, full=False,
                 result['ethernet'] = {'emulated_eeprom': eeprom, 'phy': 'RTL8211E',
                                       'mac_source': 'EEPROM' if eeprom == 'valid' else 'lab overlay',
                                       'phy_delays_preserved': True}
+            if board:
+                result['board'] = boardcheck.verify(client, work, stream, kcs, ipmi_port, ipmi_password, True)
             if full:
-                result['full'] = fullcheck.verify(client, work, password, stream)
+                result['full'] = fullcheck.verify(client, work, password, stream, board)
             if target:
                 result.update(exercise(client, work, vm, version, service, target, reject,
                                        profile_test, mac, eeprom, static_ip, stream))
                 result['management_mac_preserved'] = True
                 if reject or profile_test:
                     compare_partitions((work / 'flash').read_bytes(), original)
+                if board:
+                    result['board_after_reboot'] = boardcheck.verify(
+                        client, work, stream, kcs, ipmi_port, ipmi_password, False)
                 if full:
-                    result['full_after_reboot'] = fullcheck.verify(client, work, password, stream)
+                    result['full_after_reboot'] = fullcheck.verify(client, work, password, stream, board)
             if save_login:
                 labidentity.save(save_login, password, binding)
                 result['saved_lab_login'] = True
             if interactive:
-                serve(work, port, password, full)
+                if browser:
+                    port = stack.enter_context(boardcheck.forward_browser(browser, port))
+                serve(work, port, password, full, username)
                 try:
                     vm.wait()
                 except KeyboardInterrupt:
@@ -408,6 +465,8 @@ if __name__ == '__main__':
     identity.add_argument('--save-login', type=Path, help='save VM password to a new owner-only file')
     identity.add_argument('--login', type=Path, help='restore a saved VM login for this signed base')
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--board', action='store_true',
+                      help='test board provisioning, IPMI, ECC, watchdog, sensors and buttons')
     mode.add_argument('--panel', action='store_true',
                       help='test the separate AST2500 panel VM with QMP button and power-good inputs')
     mode.add_argument('--full', action='store_true',
@@ -421,4 +480,4 @@ if __name__ == '__main__':
         parser.error('rejection tests require --update')
     print(json.dumps(run(args.deploy, args.trusted_key, args.update, args.reject_test,
                          args.serve, args.full, args.profile_test, args.save_login, args.login,
-                         eeprom=args.eeprom, static_ip=args.static_ip, panel=args.panel), indent=2))
+                         eeprom=args.eeprom, static_ip=args.static_ip, panel=args.panel, board=args.board), indent=2))

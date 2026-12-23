@@ -21,7 +21,7 @@ KVM = '/kvm/0'
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 
-def check_units(rofs):
+def check_units(rofs, board=False):
     """A package can be installed with a systemd mask or no enable link."""
     listing = subprocess.check_output(['unsquashfs', '-ll', rofs], text=True)
     links = {}
@@ -33,8 +33,14 @@ def check_units(rofs):
     required = ('phosphor-pid-control.service', 'obmc-ikvm.service', power,
                 'bmcweb.service', 'bmcweb.socket', 'xyz.openbmc_project.adcsensor.service',
                 'xyz.openbmc_project.hwmontempsensor.service', 'xyz.openbmc_project.fansensor.service')
+    if board:
+        if any(line.endswith(('squashfs-root/etc/ipmi_pass', 'squashfs-root/etc/key_file'))
+               for line in listing.splitlines()):
+            raise ValueError('Unexpected shared IPMI credentials in board image')
+        required += ('phosphor-ipmi-host.service', 'phosphor-ipmi-kcs@ipmi-kcs3.service',
+                     'phosphor-ipmi-net@eth0.service', 'phosphor-ipmi-net@eth0.socket')
     for unit in required:
-        template = unit.replace('@0.', '@.')
+        template = re.sub(r'@[^.]+\.', '@.', unit)
         if any(links.get(f'{base}/systemd/system/{name}') == '/dev/null'
                for name in (unit, template) for base in ('etc', 'usr/lib')):
             raise ValueError(f'Masked full lab unit: {unit}')
@@ -62,10 +68,10 @@ def _asset(client, path):
         connection.close()
 
 
-def _login(client, password):
+def _login(client, password, username='labadmin'):
     connection = _https(client)
     try:
-        connection.request('POST', SESSION, json.dumps({'UserName': 'labadmin', 'Password': password}),
+        connection.request('POST', SESSION, json.dumps({'UserName': username, 'Password': password}),
                            {'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
         response = connection.getresponse()
         response.read()
@@ -122,7 +128,7 @@ def dashboard(client, password):
     script = re.search(rb'src="(/js/[A-Za-z0-9._-]+\.js)"', page)
     if not script or b'id="app"' not in page or b'/kvm/0' not in _asset(client, script[1].decode()):
         raise RuntimeError('OpenBMC dashboard or KVM client missing')
-    location, session, token = _login(client, password)
+    location, session, token = _login(client, password, client.username)
     try:
         return {'web_login': True, 'kvm_greeting': _kvm(client, session, token),
                 'physical_video_and_hid_tested': False}
@@ -139,9 +145,15 @@ def dashboard(client, password):
             connection.close()
 
 
-def sensors(client):
+RAILS = ('3VSB', '5VSB', 'VCPU', 'VSOC', 'VCCM_ABCD', 'VCCM_EFGH', 'BAT', '3V', '5V', '12V')
+
+
+def sensors(client, board=False):
     expected = {'fantach_' + fan + suffix for fan in FANS for suffix in ('', '_2')}
-    expected |= {'voltage_ADC%d_Input' % i for i in (*range(6), *range(11, 15))}
+    if board:
+        expected |= {'voltage_' + name for name in RAILS}
+    else:
+        expected |= {'voltage_ADC%d_Input' % i for i in (*range(6), *range(11, 15))}
     pwms = [f'fanpwm_PWM{i}' for i in range(4)]
     expected.update([*pwms, 'temperature_QEMU_TMP105'])
     deadline = time.monotonic() + 60
@@ -165,7 +177,7 @@ def sensors(client):
             'emulated_temperature_celsius': temp['Reading'], 'physical_cooling_tested': False}
 
 
-def verify(client, work, password, panel_stream=None):
-    return {'dashboard': dashboard(client, password), 'sensors': sensors(client),
+def verify(client, work, password, panel_stream=None, board=False):
+    return {'dashboard': dashboard(client, password), 'sensors': sensors(client, board),
             'host_power': (fullpower.exercise_power(client, work) if panel_stream is None
                            else panelcheck.exercise(client, work, panel_stream))}

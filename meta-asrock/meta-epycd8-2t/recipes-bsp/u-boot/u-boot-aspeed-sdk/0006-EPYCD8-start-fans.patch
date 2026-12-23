@@ -1,0 +1,86 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] aspeed: request full PWM on the four EPYCD8 fans before relocation
+
+Use the Linux AST2500 controller settings before autoboot. Do not switch
+the pads to a new waveform if the hardware fails the readback.
+
+Upstream-Status: Inappropriate [board-specific experimental policy]
+---
+--- a/configs/evb-ast2500_defconfig
++++ b/configs/evb-ast2500_defconfig
+@@ -7,6 +7,7 @@
+ CONFIG_ENV_OFFSET=0xF0000
+ CONFIG_NR_DRAM_BANKS=1
+ CONFIG_FIT=y
++CONFIG_BOARD_EARLY_INIT_F=y
+ CONFIG_USE_BOOTARGS=y
+ CONFIG_BOOTARGS="console=ttyS4,115200n8 root=/dev/ram rw"
+ CONFIG_USE_BOOTCOMMAND=y
+--- a/board/aspeed/evb_ast2500/evb_ast2500.c
++++ b/board/aspeed/evb_ast2500/evb_ast2500.c
+@@ -6,11 +6,65 @@
+ #include <environment.h>
+ #include <i2c.h>
+ #include <net.h>
++#include <asm/io.h>
++
++/* Same reference clock, type M divider and 255/255 request as Linux's
++ * aspeed-pwm-tacho driver. The zero rising/falling points mean full duty
++ * only with the output and clock enabled. Keep PWM4..7 and tachs alone.
++ */
++#define SCU_RESET1	0x1e6e2004
++#define SCU_PWM_MUX	0x1e6e2088
++#define SCU_VPI		0x1e6e2090
++#define SCU_MODE	0x1e6e2094
++#define PWM_CTRL	0x1e786000
++#define PWM_CLK		0x1e786004
++#define PWM_DUTY_AB	0x1e786008
++#define PWM_DUTY_CD	0x1e78600c
++#define PWM_TYPE_M	0x5f05
++#define PWM_SELECT	0xfff3 /* type, enable and clock bits */
++#define PWM_FULL	0x0f01 /* type M, PWM0..3, reference clock */
++
++static bool epycd8_fans_ready(void)
++{
++	return !(readl(SCU_RESET1) & BIT(9)) &&
++	       (readl(PWM_CTRL) & PWM_SELECT) == PWM_FULL &&
++	       (readl(PWM_CLK) & 0xffff) == PWM_TYPE_M &&
++	       !readl(PWM_DUTY_AB) && !readl(PWM_DUTY_CD);
++}
++
++int board_early_init_f(void)
++{
++	/* platform.S has unlocked the SCU. Do not override VPI or alternate
++	 * functions with priority over PWM0..3 (pinctrl-aspeed-g5.c).
++	 */
++	if ((readl(SCU_VPI) & BIT(5)) || (readl(SCU_MODE) & 3))
++		return 0;
++	clrbits_le32(SCU_RESET1, BIT(9));
++	if (readl(SCU_RESET1) & BIT(9))
++		return 0;
++
++	/* Prepare the waveform before enabling its pads. QEMU's AST2500
++	 * has no PWM model and cannot satisfy this readback.
++	 */
++	writel(0, PWM_DUTY_AB);
++	writel(0, PWM_DUTY_CD);
++	clrsetbits_le32(PWM_CLK, 0xffff, PWM_TYPE_M);
++	clrsetbits_le32(PWM_CTRL, PWM_SELECT, PWM_FULL);
++	if (epycd8_fans_ready())
++		setbits_le32(SCU_PWM_MUX, 0xf);
++	return 0;
++}
++
+ 
+ int board_late_init(void)
+ {
+ 	struct udevice *chip;
+ 	u8 mac[ARP_HLEN];
++
++	if (epycd8_fans_ready() && (readl(SCU_PWM_MUX) & 0xf) == 0xf)
++		puts("EPYCD8_COOLING PWM0-3 full duty requested\n");
++	else
++		puts("EPYCD8_COOLING early PWM unconfirmed\n");
+ 
+ 	if (eth_env_get_enetaddr("ethaddr", mac)) {
+ 		puts("EPYCD8_ETH0 environment\n");

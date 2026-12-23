@@ -76,6 +76,17 @@ class RedfishTests(unittest.TestCase):
             rf.Client.upload(client, service, b'')
         client.request.assert_called_once()
 
+    @patch.object(rf.time, 'sleep')
+    def test_task_timeout_retries_only_the_get(self, sleep):
+        client = Mock()
+        path = '/redfish/v1/TaskService/Tasks/2'
+        client.get.side_effect = [TimeoutError(), {'TaskState': 'Running'},
+                                  {'TaskState': 'Completed', 'TaskStatus': 'OK'}]
+        rf.check_task(client, (202, {'@odata.id': path}), False)
+        self.assertEqual([c.args for c in client.get.call_args_list], [(path,)] * 3)
+        client.upload.assert_not_called()
+        client.request.assert_not_called()
+
     def test_task(self):
         client = Mock()
         accepted = (202, {'@odata.id': '/redfish/v1/TaskService/Tasks/3'})

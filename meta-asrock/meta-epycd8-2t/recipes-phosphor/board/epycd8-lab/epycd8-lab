@@ -6,7 +6,16 @@ model=$(tr -d '\000' </proc/device-tree/model)
 [ "$model" = 'ASRock EPYCD8-2T BMC (QEMU only)' ] || exit 1
 echo EPYCD8_OPENBMC_LAB
 last=''
+kcs_ready=0
 while :; do
+    # Verify the bridge owns a channel after opening the KCS device. This
+    # does not simulate the x86 host or send any power commands.
+    if [ "$kcs_ready" = 0 ] && [ -d /sys/class/misc/ipmi-kcs3 ] &&
+        busctl --timeout=3s --quiet status xyz.openbmc_project.Ipmi.Channel.ipmi_kcs3 >/dev/null 2>&1 &&
+        busctl --timeout=3s --quiet status xyz.openbmc_project.Ipmi.Host >/dev/null 2>&1; then
+        echo EPYCD8_KCS3_READY
+        kcs_ready=1
+    fi
     for path in /sys/bus/i2c/devices/7-004d/hwmon/hwmon*/temp1_input; do
         [ -r "$path" ] || continue
         raw=$(cat "$path") || continue

@@ -37,6 +37,9 @@ g++ -std=c++23 -pthread -DEM_SOURCE_ROOT="\"$PWD/entity-manager\"" \
     -o validate-configs
 ./validate-configs --config "$config"
 ./validate-configs --config "$full"
+python3 -B "$here/../entity-manager/board_sensors.py" "$full" board.json
+./validate-configs --config board.json
+python3 -B "$here/test_board_sensors.py"
 g++ -std=c++23 -Ijson/include -I"$em" "$here/check-probe.cpp" "$em/probe_lexer.cpp" -o check-probe
 ./check-probe "$config"
 ./check-probe "$full" --full
@@ -45,6 +48,7 @@ grep -Fq '{"NCT6779", I2CDeviceType{"nct6779", true}}' dbus-sensors/src/hwmon-te
 patch -d dbus-sensors -p1 --fuzz=0 < "$here/../dbus-sensors/0001-Use-full-duty-on-an-invalid-initial-PWM-read.patch"
 patch -d dbus-sensors -p1 --fuzz=0 < "$here/../dbus-sensors/0002-Respect-DT-ownership-before-hwmon-probes.patch"
 grep -Fq 'static constexpr double defaultPwm = 100.0;' dbus-sensors/src/PwmSensor.cpp
+grep -Fq '(rawValue / sensorScaleFactor) / scaleFactor' dbus-sensors/src/adc/ADCSensor.cpp
 
 # These edits are valid JSON and schema-compatible, but would lower the
 # configured failure duty or drive a different output from its tach input.

@@ -1,0 +1,114 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] hwmon: expose EPYCD8 factory temperature channels
+
+Bind the board readings to the four registers used by the factory
+callbacks. Preserve the existing chip attributes, including the host's
+temperature selector and all generic TSI labels. No mux or device
+configuration writes are added.
+
+Upstream-Status: Inappropriate [experimental board profile]
+---
+--- a/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
++++ b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+@@ -118,6 +118,7 @@
+ 
+ 	hwmon@2d {
+ 		compatible = "nuvoton,nct6779";
++		asrock,epycd8-temperatures;
+ 		nuvoton,tsi-channel-mask = <1>; /* CPU at bank 4, register 0x09 */
+ 		reg = <0x2d>;
+ 	};
+--- a/drivers/hwmon/nct6775-i2c.c
++++ b/drivers/hwmon/nct6775-i2c.c
+@@ -110,6 +110,80 @@
+ };
+ MODULE_DEVICE_TABLE(i2c, nct6775_i2c_id);
+ 
++/*
++ * The EPYCD8 firmware addresses NCT6779D registers directly. In particular
++ * register 0x27 is selected by the host, so looking up a generic SYSTIN
++ * label can silently read another source. Provide read-only board aliases
++ * after all generic temp and TSI channels, without changing their mapping.
++ */
++static const struct {
++	u16 reg;
++	const char *label;
++} epycd8_temps[] = {
++	{ 0x027, "EPYCD8_CARD_SIDE" },
++	{ 0x494, "EPYCD8_MB" },
++	{ 0x409, "EPYCD8_CPU" },
++	{ 0x492, "EPYCD8_TR1" },
++};
++
++static ssize_t epycd8_temp_show(struct device *dev, struct device_attribute *attr,
++				char *buf)
++{
++	struct nct6775_data *data = dev_get_drvdata(dev);
++	u16 reg = epycd8_temps[to_sensor_dev_attr(attr)->index].reg;
++	u16 val;
++	int ret;
++
++	guard(mutex)(&data->update_lock);
++	ret = nct6775_read_value(data, reg, &val);
++	if (ret)
++		return ret;
++
++	/* The kernel fetches both TSI bytes. The factory tests the MSB. */
++	if (reg == 0x409) {
++		if (!(val >> 5) || val >= 0x8000)
++			return -ENODATA;
++		return sysfs_emit(buf, "%u\n", (val >> 5) * 125);
++	}
++
++	/* Factory callbacks discard 0x80..0xe1, keeping -30..127 C. */
++	if ((s8)val < -30)
++		return -ENODATA;
++	return sysfs_emit(buf, "%d\n", (s8)val * 1000);
++}
++
++static ssize_t epycd8_label_show(struct device *dev, struct device_attribute *attr,
++				 char *buf)
++{
++	return sysfs_emit(buf, "%s\n", epycd8_temps[to_sensor_dev_attr(attr)->index].label);
++}
++
++static_assert(NUM_TEMP + NUM_TSI_TEMP < 21);
++static SENSOR_DEVICE_ATTR_RO(temp21_input, epycd8_temp, 0);
++static SENSOR_DEVICE_ATTR_RO(temp21_label, epycd8_label, 0);
++static SENSOR_DEVICE_ATTR_RO(temp22_input, epycd8_temp, 1);
++static SENSOR_DEVICE_ATTR_RO(temp22_label, epycd8_label, 1);
++static SENSOR_DEVICE_ATTR_RO(temp23_input, epycd8_temp, 2);
++static SENSOR_DEVICE_ATTR_RO(temp23_label, epycd8_label, 2);
++static SENSOR_DEVICE_ATTR_RO(temp24_input, epycd8_temp, 3);
++static SENSOR_DEVICE_ATTR_RO(temp24_label, epycd8_label, 3);
++
++static struct attribute *epycd8_attrs[] = {
++	&sensor_dev_attr_temp21_input.dev_attr.attr,
++	&sensor_dev_attr_temp21_label.dev_attr.attr,
++	&sensor_dev_attr_temp22_input.dev_attr.attr,
++	&sensor_dev_attr_temp22_label.dev_attr.attr,
++	&sensor_dev_attr_temp23_input.dev_attr.attr,
++	&sensor_dev_attr_temp23_label.dev_attr.attr,
++	&sensor_dev_attr_temp24_input.dev_attr.attr,
++	&sensor_dev_attr_temp24_label.dev_attr.attr,
++	NULL
++};
++
++static const struct attribute_group epycd8_group = {
++	.attrs = epycd8_attrs,
++};
++
+ static int nct6775_i2c_probe_init(struct nct6775_data *data)
+ {
+ 	u32 tsi_channel_mask;
+@@ -142,6 +216,10 @@
+ 				  &tsi_channel_mask))
+ 		data->have_tsi_temp |= tsi_channel_mask & GENMASK(NUM_TSI_TEMP - 1, 0);
+ 
++	if (data->kind == nct6779 &&
++	    of_property_read_bool(client->dev.of_node, "asrock,epycd8-temperatures"))
++		return nct6775_add_attr_group(data, &epycd8_group);
++
+ 	return 0;
+ }
+ 

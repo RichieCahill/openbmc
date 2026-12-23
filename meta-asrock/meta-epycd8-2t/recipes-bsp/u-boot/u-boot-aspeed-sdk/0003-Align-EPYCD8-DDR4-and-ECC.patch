@@ -1,0 +1,180 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] aspeed: align EPYCD8 DDR4 settings and bound ECC by VGA size
+
+Use the DDR4 profile selected by AMI 02.20.00, retaining the SDK's
+strap selection, calibration and sizing. Use a single 256 MiB memory
+node in the bootloader. Initialize ECC before relocation, after the
+early fan hook, and reserve space for VGA and ECC check bytes before
+passing memory to Linux. Refuse an unexpected capacity or failed scrub.
+
+Upstream-Status: Inappropriate [EPYCD8 board lab]
+---
+--- a/arch/arm/dts/ast2500-evb.dts
++++ b/arch/arm/dts/ast2500-evb.dts
+@@ -3,12 +3,12 @@
+ #include "ast2500-u-boot.dtsi"
+ 
+ / {
+-	model = "AST2500 EVB";
+-	compatible = "aspeed,ast2500-evb", "aspeed,ast2500";
++	model = "ASRock Rack EPYCD8-2T (board lab)";
++	compatible = "asrock,epycd8-2t-bmc", "aspeed,ast2500";
+ 
+-	memory {
++	memory@80000000 {
+ 		device_type = "memory";
+-		reg = <0x80000000 0x20000000>;
++		reg = <0x80000000 0x10000000>;
+ 	};
+ 
+ 	chosen {
+--- a/arch/arm/mach-aspeed/ast2500/platform.S
++++ b/arch/arm/mach-aspeed/ast2500/platform.S
+@@ -141,18 +141,13 @@
+  ******************************************************************************/
+ //#define ASTMMC_INIT_RESET_MODE_FULL
+ 
+-/******************************************************************************
+-  There is a compatibility issue for Hynix DDR4 SDRAM.
+-  Hynix DDR4 SDRAM is more weak on noise margin compared to Micron and Samsung DDR4.
+-  To well support Hynix DDR4, it requlres to slow down the DDR4 operating frequency
+-  from 1600Mbps to 1536/1488/1440 Mbps. The target frequency that can be used depends
+-  on the MB layout. Customer can find the appropriate frequency for their products.
+-  Below are the new defined parameters for the Hynix DDR4 supporting.
+- ******************************************************************************/
+-#define CONFIG_DDR4_SUPPORT_HYNIX              @ Enable this when Hynix DDR4 included in the BOM
+-//#define CONFIG_DDR4_HYNIX_SET_1536
+-//#define CONFIG_DDR4_HYNIX_SET_1488
+-#define CONFIG_DDR4_HYNIX_SET_1440
++/* EPYCD8 02.20.00 uses the standard DDR4-1600 table (MR13 = 0x101)
++ * and both stock CLKIN branches, without the EVB Hynix override.
++ * dram_init() handles bounded ECC setup on SRAM before relocation.
++ */
++#if defined(CONFIG_RAM) || defined(CONFIG_DRAM_ECC) || !defined(CONFIG_ARCH_FIXUP_FDT_MEMORY)
++#error "EPYCD8 requires assembly training, board ECC and FDT memory fixup"
++#endif
+ 
+ #define ASTMMC_REGIDX_010    0x00
+ #define ASTMMC_REGIDX_014    0x04
+--- a/arch/arm/mach-aspeed/ast2500/board_common.c
++++ b/arch/arm/mach-aspeed/ast2500/board_common.c
+@@ -12,6 +12,8 @@
+ #include <asm/arch/sdram_ast2500.h>
+ #include <asm/arch/timer.h>
+ #include <linux/err.h>
++#include <linux/iopoll.h>
++#include <linux/sizes.h>
+ #include <dm/uclass.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -163,48 +165,71 @@
+ 		return 0;
+ }
+ 
+-__weak int dram_init(void)
+-{
+-#ifdef CONFIG_RAM
+-	struct udevice *dev;
+-	struct ram_info ram;
++/*
++ * The AMI bootloader sets 0x0d200000 in MCR54 and gives Linux 210 MiB.
++ * This SDK interprets MCR54 as the inclusive last protected MiB. Allow
++ * room for that entire range plus one check byte per eight data bytes.
++ * QEMU reserves 64 MiB for VGA, so the factory range cannot fit there.
++ */
++static int epycd8_ecc_range(u32 dram_mb, u32 vga_mb, u32 *range, u32 *usable)
++{
++	u32 protected_mb;
++
++	if (dram_mb != 256 || (vga_mb != 8 && vga_mb != 16 &&
++			       vga_mb != 32 && vga_mb != 64))
++		return -EINVAL;
++	protected_mb = min(211U, (dram_mb - vga_mb) * 8 / 9);
++	*range = (protected_mb - 1) << 20;
++	*usable = min(210U, protected_mb) << 20;
++	return 0;
++}
++
++/* Called before relocation. Code is in SPI and the stack is in SRAM. */
++int dram_init(void)
++{
++	struct ast2500_sdrammc_regs *regs = (void *)ASPEED_SDRAM_CTRL;
++	const u32 mask = SDRAM_CONF_ECC_EN | SDRAM_CONF_CACHE_ADDR_CTRL;
++	u32 range, usable, status;
+ 	int ret;
+ 
+-	ret = uclass_get_device(UCLASS_RAM, 0, &dev);
+-	if (ret) {
+-		debug("DRAM FAIL1\r\n");
++	ret = epycd8_ecc_range(ast_sdmc_get_mem_size() / SZ_1M,
++			       ast_sdmc_get_vram_size() / SZ_1M, &range, &usable);
++	if (ret)
+ 		return ret;
+-	}
+-
+-	ret = ram_get_info(dev, &ram);
+-	if (ret) {
+-		debug("DRAM FAIL2\r\n");
+-		return ret;
+-	}
+-
+-	gd->ram_size = ram.size;
+-#else
+-	u32 vga = ast_sdmc_get_vram_size();
+-	u32 dram = ast_sdmc_get_mem_size();
+-
+-#ifdef CONFIG_ARCH_FIXUP_FDT_MEMORY
+-	/*
+-	 * U-boot will fixup the memory node in kernel's DT.  The ECC redundancy
+-	 * is unable to handle now, just report the ECC size as the ram size.
+-	 */
+-	if (ast_sdmc_is_ecc_on())
+-		gd->ram_size = ast_sdmc_get_ecc_size();
+-	else
+-		gd->ram_size = dram - vga;
+-#else
+-	/*
+-	 * Report the memory size regardless the ECC redundancy, let kernel
+-	 * handle the ram paritions
+-	 */
+-	gd->ram_size = dram - vga;
+-#endif /* end of "#ifdef CONFIG_ARCH_FIXUP_FDT_MEMORY" */
+-#endif /* end of "#ifdef CONFIG_RAM" */
+-	return 0;
++
++	writel(SDRAM_UNLOCK_KEY, &regs->protection_key);
++	setbits_le32(&regs->config, mask);
++	writel(range, &regs->ecc_range_ctrl);
++	if ((readl(&regs->config) & mask) != mask ||
++	    readl(&regs->ecc_range_ctrl) != range) {
++		ret = -EIO;
++		goto lock;
++	}
++
++	writel(0, &regs->test_init_val);
++	writel(0, &regs->test_addr);
++	writel(0x221, &regs->ecc_test_ctrl);
++	ret = readl_poll_timeout(&regs->ecc_test_ctrl, status,
++				 status & (SDRAM_TEST_DONE | SDRAM_TEST_FAIL),
++				 5000000);
++	writel(0, &regs->ecc_test_ctrl);
++	if (ret || (status & SDRAM_TEST_FAIL)) {
++		ret = ret ? ret : -EIO;
++		goto lock;
++	}
++	writel(SDRAM_ICR_RESET_ALL, &regs->intr_ctrl);
++	writel(0, &regs->intr_ctrl);
++	writel(BIT(10), &regs->ecc_test_ctrl); /* automatic scrubbing */
++	if (!(readl(&regs->ecc_test_ctrl) & BIT(10))) {
++		ret = -EIO;
++		goto lock;
++	}
++	gd->ram_size = usable;
++lock:
++	writel(0, &regs->protection_key);
++	if (ret)
++		puts("EPYCD8 ECC initialization failed\n");
++	return ret;
+ }
+ 
+ void board_add_ram_info(int use_default)

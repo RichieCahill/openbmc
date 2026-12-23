@@ -10,6 +10,13 @@ import fullcheck as full
 
 class FullTests(unittest.TestCase):
     @patch.object(full.subprocess, 'check_output')
+    def test_board_does_not_ship_shared_ipmi_credentials(self, listing):
+        for filename in ('ipmi_pass', 'key_file'):
+            listing.return_value = f'-rw------- root/root squashfs-root/etc/{filename}\n'
+            with self.assertRaisesRegex(ValueError, 'shared IPMI'):
+                full.check_units('image-rofs', board=True)
+
+    @patch.object(full.subprocess, 'check_output')
     def test_installed_but_masked_or_unlinked_controller(self, listing):
         listing.return_value = ('lrwx squashfs-root/etc/systemd/system/multi-user.target.wants/'
                                 'phosphor-pid-control.service -> /usr/lib/systemd/system/'

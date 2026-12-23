@@ -4,6 +4,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda
 COMPATIBLE_MACHINE = "^epycd8-2t$"
 PACKAGE_ARCH = "${MACHINE_ARCH}"
 SRC_URI = "file://epycd8-lab.service file://epycd8-lab"
+S = "${UNPACKDIR}"
 inherit systemd
 SYSTEMD_SERVICE:${PN} = "epycd8-lab.service"
 

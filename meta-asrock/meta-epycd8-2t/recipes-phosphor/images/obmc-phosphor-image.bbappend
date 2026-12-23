@@ -3,9 +3,10 @@
 IMAGE_FEATURES:remove:epycd8-2t = " \
     obmc-chassis-mgmt obmc-chassis-state-mgmt obmc-console obmc-debug-collector \
     obmc-devtools obmc-dmtf-pmci obmc-dmtf-spdm obmc-fan-control obmc-fan-mgmt \
-    obmc-flash-mgmt obmc-health-monitor obmc-host-ctl obmc-host-ipmi obmc-leds \
-    obmc-net-ipmi obmc-remote-logging-mgmt obmc-software obmc-system-mgmt \
+    obmc-flash-mgmt obmc-health-monitor obmc-host-ctl obmc-leds \
+    obmc-remote-logging-mgmt obmc-software obmc-system-mgmt \
     obmc-telemetry obmc-tpm obmc-user-mgmt-ldap ssh-server-dropbear \
+    ${@'' if d.getVar('EPYCD8_BOARD') == '1' else 'obmc-host-ipmi obmc-net-ipmi'} \
     ${@'obmc-webui' if d.getVar('EPYCD8_FULL') != '1' else ''} \
 "
 # Select the PID controller directly to avoid pulling in a second fan stack.
@@ -18,10 +19,14 @@ IMAGE_INSTALL:append:epycd8-2t = "${@' phosphor-software-manager-updater phospho
 
 # Provision a password only in the private, writable overlay. Never ship
 # a shared login in the network-enabled factory image or the update.
-EPYCD8_USERS = "usermod -p '!' root; useradd -M -s /sbin/nologin -G priv-admin,redfish,web labadmin;"
+EPYCD8_ADMIN = "${@'bmcadmin' if d.getVar('EPYCD8_BOARD') == '1' else 'labadmin'}"
+EPYCD8_USERS = "usermod -p '!' root; useradd -M -s /sbin/nologin -G priv-admin,redfish,web ${EPYCD8_ADMIN};"
 EXTRA_USERS_PARAMS:append:epycd8-2t = "${@' ' + d.getVar('EPYCD8_USERS') if d.getVar('EPYCD8_NETWORK') == '1' else ''}"
 
 python __anonymous() {
+    if (d.getVar("MACHINE") == "epycd8-2t" and d.getVar("EPYCD8_BOARD") == "1"
+            and d.getVar("EPYCD8_PANEL") != "1"):
+        bb.fatal("EPYCD8_BOARD requires EPYCD8_PANEL")
     if (d.getVar("MACHINE") == "epycd8-2t" and d.getVar("EPYCD8_PANEL") == "1"
             and d.getVar("EPYCD8_FULL") != "1"):
         bb.fatal("EPYCD8_PANEL requires EPYCD8_FULL")
@@ -34,6 +39,14 @@ python __anonymous() {
                 or not os.path.isabs(key) or not os.path.isfile(key)):
             bb.fatal('The EPYCD8 network lab requires an explicit private SIGNING_KEY file')
         d.appendVarFlag('do_generate_static_tar', 'file-checksums', ' %s:True' % key)
+}
+
+# PAM ships a sample IPMI credential store and seed. Enroll only after
+# offline provisioning. PAM creates the store on the first IPMI user change.
+ROOTFS_POSTPROCESS_COMMAND:append:epycd8-2t = "${@' epycd8_clear_ipmi_defaults' if d.getVar('EPYCD8_BOARD') == '1' else ''}"
+
+epycd8_clear_ipmi_defaults() {
+    rm -f "${IMAGE_ROOTFS}${sysconfdir}/key_file" "${IMAGE_ROOTFS}${sysconfdir}/ipmi_pass"
 }
 
 # Run after package installation. A mask installed by a package can cause

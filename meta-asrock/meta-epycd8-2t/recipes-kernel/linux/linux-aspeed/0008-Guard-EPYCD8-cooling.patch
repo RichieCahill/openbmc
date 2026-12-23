@@ -1,0 +1,151 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] hwmon: guard the four EPYCD8 full-duty channels
+
+Catch PWM drift independently of the userspace control loop. This board
+is still using fixed full duty. Do not reset the controller on teardown.
+
+Upstream-Status: Inappropriate [board-specific experimental policy]
+---
+--- a/drivers/hwmon/aspeed-pwm-tacho.c
++++ b/drivers/hwmon/aspeed-pwm-tacho.c
+@@ -18,6 +18,7 @@
+ #include <linux/reset.h>
+ #include <linux/sysfs.h>
+ #include <linux/thermal.h>
++#include <linux/workqueue.h>
+ 
+ /* ASPEED PWM & FAN Tach Register Definition */
+ #define ASPEED_PTCR_CTRL		0x00
+@@ -197,6 +198,9 @@
+ 	const struct attribute_group *groups[3];
+ 	/* protects access to shared ASPEED_PTCR_RESULT */
+ 	struct mutex tach_lock;
++	struct delayed_work guard_work;
++	bool guarded;
++	bool unconfirmed;
+ };
+ 
+ enum type { TYPEM, TYPEN, TYPEO };
+@@ -574,6 +578,65 @@
+ 	return (clk_source * 60) / (2 * raw_data * tach_div);
+ }
+ 
++/*
++ * EPYCD8 bring-up policy. Mirror aspeed_create_type() and the 255/255
++ * setting for A..D. pwm_show() returns a cached request, so inspect the
++ * controller directly. Never mistake register readback for fan rotation.
++ */
++#define EPYCD8_PWM_MASK	(ASPEED_PTCR_CTRL_SET_PWMA_TYPE_MASK | \
++			 ASPEED_PTCR_CTRL_SET_PWMB_TYPE_MASK | \
++			 ASPEED_PTCR_CTRL_SET_PWMC_TYPE_MASK | \
++			 ASPEED_PTCR_CTRL_SET_PWMD_TYPE_MASK | \
++			 GENMASK(11, 8) | ASPEED_PTCR_CTRL_CLK_SRC | ASPEED_PTCR_CTRL_CLK_EN)
++#define EPYCD8_PWM_FULL	(GENMASK(11, 8) | ASPEED_PTCR_CTRL_CLK_EN)
++#define EPYCD8_PWM_CLK	((M_PWM_PERIOD << ASPEED_PTCR_CLK_CTRL_TYPEM_UNIT) | \
++			 (M_PWM_DIV_H << ASPEED_PTCR_CLK_CTRL_TYPEM_H) | M_PWM_DIV_L)
++
++static bool epycd8_full_duty(struct regmap *map)
++{
++	unsigned int ctrl, clk, ab, cd;
++
++	return !regmap_read(map, ASPEED_PTCR_CTRL, &ctrl) &&
++	       (ctrl & EPYCD8_PWM_MASK) == EPYCD8_PWM_FULL &&
++	       !regmap_read(map, ASPEED_PTCR_CLK_CTRL, &clk) &&
++	       (clk & ASPEED_PTCR_CLK_CTRL_TYPEM_MASK) == EPYCD8_PWM_CLK &&
++	       !regmap_read(map, ASPEED_PTCR_DUTY0_CTRL, &ab) && !ab &&
++	       !regmap_read(map, ASPEED_PTCR_DUTY1_CTRL, &cd) && !cd;
++}
++
++static bool epycd8_restore_fans(struct regmap *map)
++{
++	if (epycd8_full_duty(map))
++		return true;
++
++	/* Attempt all four outputs even if one access fails. */
++	regmap_write(map, ASPEED_PTCR_DUTY0_CTRL, 0);
++	regmap_write(map, ASPEED_PTCR_DUTY1_CTRL, 0);
++	regmap_update_bits(map, ASPEED_PTCR_CLK_CTRL,
++			   ASPEED_PTCR_CLK_CTRL_TYPEM_MASK, EPYCD8_PWM_CLK);
++	regmap_update_bits(map, ASPEED_PTCR_CTRL, EPYCD8_PWM_MASK, EPYCD8_PWM_FULL);
++	return epycd8_full_duty(map);
++}
++
++static void epycd8_guard_work(struct work_struct *work)
++{
++	struct aspeed_pwm_tacho_data *priv =
++		container_of(to_delayed_work(work), struct aspeed_pwm_tacho_data, guard_work);
++	bool ok = epycd8_restore_fans(priv->regmap);
++
++	if (!ok && !priv->unconfirmed)
++		pr_warn("EPYCD8_COOLING PWM readback unavailable, retry in 30 s\n");
++	if (ok && priv->unconfirmed)
++		pr_info("EPYCD8_COOLING PWM register readback recovered\n");
++	priv->unconfirmed = !ok;
++	queue_delayed_work(system_highpri_wq, &priv->guard_work, ok ? HZ : 30 * HZ);
++}
++
++static bool epycd8_disallowed(struct aspeed_pwm_tacho_data *priv, int port, long duty)
++{
++	return priv->guarded && port >= PWMA && port <= PWMD && duty != PWM_MAX;
++}
++
+ static ssize_t pwm_store(struct device *dev, struct device_attribute *attr,
+ 			 const char *buf, size_t count)
+ {
+@@ -589,6 +652,9 @@
+ 
+ 	if (fan_ctrl < 0 || fan_ctrl > PWM_MAX)
+ 		return -EINVAL;
++
++	if (epycd8_disallowed(priv, index, fan_ctrl))
++		return -EPERM;
+ 
+ 	if (priv->pwm_port_fan_ctrl[index] == fan_ctrl)
+ 		return count;
+@@ -799,6 +865,9 @@
+ 	if (state > cdev->max_state)
+ 		return -EINVAL;
+ 
++	if (epycd8_disallowed(cdev->priv, cdev->pwm_port, cdev->cooling_levels[state]))
++		return -EPERM;
++
+ 	cdev->cur_state = state;
+ 	cdev->priv->pwm_port_fan_ctrl[cdev->pwm_port] =
+ 					cdev->cooling_levels[cdev->cur_state];
+@@ -901,6 +970,13 @@
+ {
+ 	struct aspeed_pwm_tacho_data *priv = data;
+ 
++	if (priv->guarded) {
++		/* Leave cooling requested on detachment and failed probe. */
++		disable_delayed_work_sync(&priv->guard_work);
++		if (!epycd8_restore_fans(priv->regmap))
++			pr_warn("EPYCD8_COOLING unable to confirm duty at release\n");
++		return;
++	}
+ 	reset_control_assert(priv->rst);
+ }
+ 
+@@ -937,6 +1013,11 @@
+ 	if (ret)
+ 		return ret;
+ 
++	priv->guarded = of_machine_is_compatible("asrock,epycd8-2t-bmc-qemu") &&
++			of_device_is_compatible(np, "aspeed,ast2500-pwm-tacho");
++	if (priv->guarded)
++		INIT_DELAYED_WORK(&priv->guard_work, epycd8_guard_work);
++
+ 	ret = devm_add_action_or_reset(dev, aspeed_pwm_tacho_remove, priv);
+ 	if (ret)
+ 		return ret;
+@@ -965,6 +1046,10 @@
+ 	hwmon = devm_hwmon_device_register_with_groups(dev,
+ 						       "aspeed_pwm_tacho",
+ 						       priv, priv->groups);
++	if (!IS_ERR(hwmon) && priv->guarded) {
++		dev_info(dev, "EPYCD8_COOLING PWM0-3 register guard active\n");
++		queue_delayed_work(system_highpri_wq, &priv->guard_work, 0);
++	}
+ 	return PTR_ERR_OR_ZERO(hwmon);
+ }
+ 

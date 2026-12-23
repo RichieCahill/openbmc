@@ -17,7 +17,8 @@ import sizecheck
 SIGNED = ('image-kernel', 'image-rofs', 'image-rwfs', 'image-u-boot', 'MANIFEST', 'publickey')
 MEMBERS = set(SIGNED) | {name + '.sig' for name in SIGNED} | {'image-full.sig'}
 MAX_BYTES = 30 << 20  # bmcweb request body limit
-PROFILES = {'panel': 'org.openbmc.EPYCD8.QEMU.Panel.Static32V1',
+PROFILES = {'board': 'org.openbmc.EPYCD8.QEMU.Board.Static32V1',
+            'panel': 'org.openbmc.EPYCD8.QEMU.Panel.Static32V1',
             'full': 'org.openbmc.EPYCD8.QEMU.Full.Static32V1',
             'network': 'org.openbmc.EPYCD8.QEMU.Network.Static32V1'}
 

@@ -5,6 +5,11 @@ SRC_URI:append:epycd8-2t = "${@' file://0001-Skip-unchanged-EPYCD8-partitions.pa
 do_install:append:epycd8-2t() {
     if [ "${EPYCD8_NETWORK}" = 1 ]; then
         echo /etc/ssl/certs/https/server.pem >> "${D}/whitelist"
+        if [ "${EPYCD8_BOARD}" = 1 ]; then
+            # The stock whitelist already preserves /etc/ipmi_pass.
+            echo /etc/key_file >> "${D}/whitelist"
+            echo /var/lib/ipmi >> "${D}/whitelist"
+        fi
         # Only shutdown consumes the updater's atomically staged directory.
         # Keep the original init-time path for reset and recovery operations.
         for script in shutdown update; do

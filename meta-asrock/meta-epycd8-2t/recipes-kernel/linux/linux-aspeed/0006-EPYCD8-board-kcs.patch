@@ -1,0 +1,23 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] ARM: dts: aspeed: bind the EPYCD8 polled KCS interface
+
+The host reports an 0xca2 KCS base, register spacing one and no IRQ.
+Use the ASPEED KCS3 routing used by the adjacent ASRock Rack platforms.
+Leave KCS1, KCS2, KCS4 and BT off. The host wiring still needs testing.
+
+Upstream-Status: Inappropriate [experimental board profile]
+---
+--- a/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
++++ b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+@@ -79,6 +79,11 @@
+ 	status = "okay";
+ };
+ 
++&kcs3 {
++	aspeed,lpc-io-reg = <0xca2>;
++	status = "okay";
++};
++
+ &mac0 {
+ 	status = "okay";
+ 	phy-mode = "rgmii";

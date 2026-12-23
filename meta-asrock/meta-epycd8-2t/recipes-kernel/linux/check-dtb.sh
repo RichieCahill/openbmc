@@ -4,13 +4,15 @@ set -euo pipefail
 network=0
 full=0
 panel=0
+board=0
 case ${1-} in
     --network) network=1; shift ;;
     --full) network=1; full=1; shift ;;
+    --board) network=1; full=1; panel=1; board=1; shift ;;
     --panel) network=1; full=1; panel=1; shift ;;
 esac
 if (( $# < 1 || $# > 2 )); then
-    echo "Usage: $0 [--network|--full|--panel] aspeed-bmc-asrock-epycd8-2t.dtb [kernel.config]" >&2
+    echo "Usage: $0 [--network|--full|--panel|--board] aspeed-bmc-asrock-epycd8-2t.dtb [kernel.config]" >&2
     exit 2
 fi
 dtb=$1
@@ -79,6 +81,21 @@ for device in "$fmc"/flash@{1,2} /ahb/spi@{1e630000,1e631000} \
         /ahb/ethernet@1e680000 /ahb/apb/{sgpio@1e780200,display@1e6e6000}; do
     expect s "$device" status disabled
 done
+
+lpc=/ahb/apb/lpc@1e789000
+for dev in kcs@24 kcs@28 kcs@114 ibt@140; do
+    expect s "$lpc/$dev" status disabled
+done
+if (( board )); then
+    expect s "$lpc/kcs@2c" status okay
+    expect x "$lpc/kcs@2c" aspeed,lpc-io-reg ca2
+    if fdtget -p "$dtb" "$lpc/kcs@2c" | grep -qx aspeed,lpc-interrupts; then
+        echo 'Expected polled host KCS without a host IRQ' >&2
+        exit 1
+    fi
+else
+    expect s "$lpc/kcs@2c" status disabled
+fi
 
 gpio=/ahb/apb/gpio@1e780000
 pwm=/ahb/apb/pwm-tacho-controller@1e786000
@@ -175,6 +192,9 @@ for i in {0..13}; do
         expect s "$bus/hwmon@2d" compatible nuvoton,nct6779
         expect x "$bus/hwmon@2d" reg 2d
         expect u "$bus/hwmon@2d" nuvoton,tsi-channel-mask 1
+        if (( board )); then
+            expect x "$bus/hwmon@2d" asrock,epycd8-temperatures ""
+        fi
     elif (( full && i == 2 )); then
         expect s "$bus" status okay
         [[ -z $(fdtget -l "$dtb" "$bus") ]] || { echo 'Unexpected I2C2 devices' >&2; exit 1; }

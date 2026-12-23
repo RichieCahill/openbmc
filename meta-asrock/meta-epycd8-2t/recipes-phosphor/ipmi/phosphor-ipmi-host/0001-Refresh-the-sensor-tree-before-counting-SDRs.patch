@@ -1,0 +1,26 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] dbus-sdr: refresh the sensor tree before counting SDRs
+
+Get SDR Repository Info can be the first request at startup or after an
+InterfacesAdded or InterfacesRemoved signal clears the local tree. In
+that case getNumberOfSensors() returns zero until another command reads
+the sensors. Use the same cached ObjectMapper lookup as Get SDR so the
+record count includes sensors on the first request.
+
+Upstream-Status: Pending
+---
+--- a/dbus-sdr/sensorcommands.cpp
++++ b/dbus-sdr/sensorcommands.cpp
+@@ -2427,6 +2427,12 @@
+               >
+     ipmiStorageGetSDRRepositoryInfo(ipmi::Context::ptr ctx)
+ {
++    auto& sensorTree = getSensorTree();
++    if (!getSensorSubtree(sensorTree) && sensorTree.empty())
++    {
++        return ipmi::responseResponseError();
++    }
++
+     constexpr const uint16_t unspecifiedFreeSpace = 0xFFFF;
+     uint16_t recordCount =
+         ipmi::getNumberOfSensors() + ipmi::sensor::getOtherSensorsCount(ctx);

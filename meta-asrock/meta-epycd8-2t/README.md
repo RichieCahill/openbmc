@@ -6,7 +6,10 @@ This experimental machine models an AST2500 with 256 MiB of RAM and
 The EVB bootloader, memory initialization and peripheral routing have
 not been validated on an EPYCD8-2T. No ASRock firmware file is required.
 
-Use the [full lab](#full-lab) to exercise boot, Ethernet, browser and
+Use the [board lab](#board-lab) for offline provisioning, KCS and LAN IPMI,
+factory-derived memory settings, early fan requests and named sensors.
+It includes the [panel lab](#panel-lab) and all [full lab](#full-lab)
+features. Use the full lab by itself to exercise boot, Ethernet, browser and
 Redfish login, cooling requests, temperature monitoring, host power,
 KVM and signed BMC updates together. The original offline and
 [network](#network-lab) builds remain available for regression tests.
@@ -210,6 +213,109 @@ The [panel lab](#panel-lab) exercises the actual controller interfaces.
   The update tests repeat the runtime checks after reboot.
   SSH, remote IPMI, host KCS and a physical recovery procedure remain
   outside these tests. There is no automatic rollback.
+
+## Board lab
+
+**For QEMU only.** This profile can drive real pins and overwrites the
+factory flash layout. Keep it off the motherboard. The harness only opens
+loopback network ports and private emulator sockets.
+
+Follow [the signed build procedure](#build-a-pair-of-signed-versions) in
+a fresh directory with a separate key. Replace the network setting there
+with these three lines. Keep the signing key and version settings.
+
+```bitbake
+EPYCD8_FULL = "1"
+EPYCD8_PANEL = "1"
+EPYCD8_BOARD = "1"
+```
+
+The signed compatibility name is `org.openbmc.EPYCD8.QEMU.Board.Static32V1`.
+Keep the private signing key offline between builds. Updates require the
+same signer and profile. Use the split tar for updates. The personalized
+raw image contains private data and is never an update payload.
+
+### Provision a private VM
+
+The generic image ships with locked accounts. The offline tool verifies
+the signed archive against an independent public key, requires an empty
+writable partition and adds only a private JFFS2 overlay. It generates a
+fresh password for `bmcadmin`, a self-signed TLS certificate and key,
+and a per-instance seed for IPMI password storage. The image omits the
+PAM sample credentials. Root remains locked. The administrator has web
+and Redfish access. To enroll an IPMI user, create a separate Operator
+with account type `IPMI` through Redfish after authenticating as the
+administrator. Use a different password of at most 20 ASCII characters.
+
+Use the same `first`, `key` and `update` paths as in
+[the network test](#try-the-api-and-test-an-upgrade). The following optional
+command keeps the result in a new directory under a private, user-owned
+parent with mode 0700. The path must be free of symlinks.
+
+```bash
+private=$(mktemp -d "$HOME/epycd8-private.XXXXXXXX")
+python3 -B "$layer/tools/boardprovision.py" \
+    "$first/obmc-phosphor-image-epycd8-2t.static.mtd.tar" "$key" "$private/unit"
+```
+
+Keep `admin.json` (plaintext password and image digest) and `board-lab.mtd`
+(32 MiB image containing the TLS private key) private. Pin `cert.pem` on
+the client. The TLS subject defaults to 127.0.0.1. Use `--hostname` with
+a DNS name or IP address when preparing another isolated VM.
+
+### Exercise the combined image
+
+Install the [full lab](#full-lab) tools, Python 3.12 or newer, iproute2
+and ipmitool with LANplus cipher suite 17 support. Run as an ordinary
+Linux user with unprivileged user and network namespaces available.
+The harness uses the same provisioning code in a temporary directory
+for each test and emulates a valid EEPROM on the dedicated port.
+
+The VM and clients run in a fresh namespace with only the loopback
+interface. This permits UDP replies on the forwarded IPMI port while
+keeping the VM off external networks. Restricted libslirp 4.9.7 discards
+these replies. If isolation fails, the harness stops before boot. To
+keep a VM running for a browser session, use `--board --serve` in place
+of the update options. Only that mode relays HTTPS to host loopback.
+
+```bash
+bash "$layer/recipes-kernel/linux/check-dtb.sh" --board "$first/aspeed-bmc-asrock-epycd8-2t.dtb"
+python3 -B "$layer/tools/updatecheck.py" "$update" "$key" --profile board
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --board --update "$update"
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --board --update "$update" --reject-test
+```
+
+- The host test sends Get Device ID to the KCS3 bridge at the configured
+  LPC base `0xca2`. QEMU needs help selecting command and data accesses.
+  The guest produces the acknowledgements and IPMI reply. No physical
+  host, x86 I/O cycles or IRQ routing are tested.
+- The [network test](tools/boardcheck.py) uses authenticated HTTPS to
+  provision a separate IPMI-only Operator through Redfish AccountService.
+  It checks IPMI 2.0 Get Device ID, the initial sensor repository count
+  and chassis power status over LANplus. The dynamic SDR provider loads
+  the sensor list on the first request, including after a reboot. The
+  test also reads the full sensor records and checks the virtual TMP105.
+  The VM has 23 full sensors and two locator records. Its ADC values
+  can trip the standby and battery thresholds. These are simulated
+  voltages and must never be used to adjust the physical board limits.
+  It keeps that password out of command arguments and logs. The test
+  checks both accounts again after reboot without re-enrolling either.
+- The [boot checks](recipes-bsp/u-boot/README.md) compare compiled code
+  with factory data and verify the ECC range, Linux RAM and video
+  reservation. QEMU skips real DRAM training.
+- The [cooling checks](recipes-phosphor/fans/README.md) cover the early
+  full-duty request, kernel register guard and SoC watchdog. QEMU lacks
+  PWM readback. Independent cooling and physical tach checks remain essential.
+- The [sensor mappings](recipes-phosphor/configuration/README.md) cover
+  ten voltage rails and four read-only temperature inputs. DIMM switch
+  routing is recorded for bench validation. The real shared bus stays
+  untouched until ownership and safe arbitration are established.
+
+The stock QEMU AST2500 ROM mirror can retain the original bootloader
+after a warm restart. Cold-launch the updated flash in a new process
+before claiming execution of a changed U-Boot. See
+[the recovery requirements](#before-any-hardware-trial). There is no
+automatic rollback or guarantee of physical board operation.
 
 ## Panel lab
 
