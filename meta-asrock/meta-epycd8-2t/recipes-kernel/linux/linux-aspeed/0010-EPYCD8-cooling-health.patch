@@ -1,0 +1,65 @@
+From: EPYCD8-2T board port <epycd8-2t@localhost>
+Subject: [PATCH] hwmon: report EPYCD8 full-duty register readback
+
+Bind the existing full-duty guard to the hardware device tree. Publish a
+read-only hardware sample for the EPYCD8 thermal supervisor. Controller I/O
+errors fail the sample, independent of the last PWM sysfs request.
+
+Upstream-Status: Inappropriate [EPYCD8 hardware trial policy]
+---
+--- a/drivers/hwmon/aspeed-pwm-tacho.c
++++ b/drivers/hwmon/aspeed-pwm-tacho.c
+@@ -195,7 +195,7 @@
+ 	u8 pwm_port_fan_ctrl[8];
+ 	u8 fan_tach_ch_source[MAX_ASPEED_FAN_TACH_CHANNELS];
+ 	struct aspeed_cooling_device *cdev[8];
+-	const struct attribute_group *groups[3];
++	const struct attribute_group *groups[4];
+ 	/* protects access to shared ASPEED_PTCR_RESULT */
+ 	struct mutex tach_lock;
+ 	struct delayed_work guard_work;
+@@ -604,6 +604,25 @@
+ 	       !regmap_read(map, ASPEED_PTCR_DUTY1_CTRL, &cd) && !cd;
+ }
+ 
++/* Return a fresh controller sample. Cached pwmN cannot authorize power-on. */
++static ssize_t epycd8_pwm_ok_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct aspeed_pwm_tacho_data *priv = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", epycd8_full_duty(priv->regmap));
++}
++static DEVICE_ATTR_RO(epycd8_pwm_ok);
++
++static struct attribute *epycd8_guard_attrs[] = {
++	&dev_attr_epycd8_pwm_ok.attr,
++	NULL,
++};
++
++static const struct attribute_group epycd8_guard_group = {
++	.attrs = epycd8_guard_attrs,
++};
++
+ static bool epycd8_restore_fans(struct regmap *map)
+ {
+ 	if (epycd8_full_duty(map))
+@@ -1013,7 +1032,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	priv->guarded = of_machine_is_compatible("asrock,epycd8-2t-bmc-qemu") &&
++	priv->guarded = of_machine_is_compatible("asrock,epycd8-2t-bmc") &&
+ 			of_device_is_compatible(np, "aspeed,ast2500-pwm-tacho");
+ 	if (priv->guarded)
+ 		INIT_DELAYED_WORK(&priv->guard_work, epycd8_guard_work);
+@@ -1042,7 +1061,8 @@
+ 
+ 	priv->groups[0] = &pwm_dev_group;
+ 	priv->groups[1] = &fan_dev_group;
+-	priv->groups[2] = NULL;
++	priv->groups[2] = priv->guarded ? &epycd8_guard_group : NULL;
++	priv->groups[3] = NULL;
+ 	hwmon = devm_hwmon_device_register_with_groups(dev,
+ 						       "aspeed_pwm_tacho",
+ 						       priv, priv->groups);

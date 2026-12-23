@@ -35,6 +35,26 @@ class ProvisionTests(unittest.TestCase):
             with self.subTest(shadow=shadow), self.assertRaises(ValueError):
                 provision.personalize_shadow(shadow, 'test')
 
+    def test_per_image_fallback_requires_firmware_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            first, second = Path(d) / 'a', Path(d) / 'b'
+            mac = provision.install_fallback(first)
+            self.assertRegex(mac, r'^02(:[0-9a-f]{2}){5}$')
+            self.assertNotEqual(mac, provision.install_fallback(second))
+            link = first / 'systemd/network/10-epycd8-fallback.link'
+            self.assertIn('KernelCommandLine=epycd8.mac_fallback=1\n', link.read_text())
+            self.assertIn(f'MACAddress={mac}\n', link.read_text())
+            with self.assertRaises(FileExistsError):
+                provision.install_fallback(first)
+
+    def test_hardware_release(self):
+        release = provision.updatecheck.release
+        self.assertLess(release('1.9.1'), release('1.10.0'))
+        self.assertEqual(release('4294967295.0.0'), (0xffffffff, 0, 0))
+        for value in ('01.2.3', '1..3', '1.2.4294967296', '1.2.3b', '1.2.3\n', '1.2', '1.-1.0'):
+            with self.assertRaises(ValueError):
+                release(value)
+
     def test_certificate_san(self):
         self.assertEqual(provision.subject('10.1.2.3'), 'IP:10.1.2.3')
         self.assertEqual(provision.subject('::1'), 'IP:::1')
@@ -111,7 +131,12 @@ class BoardTests(unittest.TestCase):
         names = [*boardcheck.fullcheck.RAILS, *(f'PWM{i}' for i in range(4))]
         names += [fan + suffix for fan in boardcheck.fullcheck.FANS for suffix in ('', '_2')]
         rows = ''.join(f'{name} | 01h | ns | 0.1 | No Reading\n' for name in names)
+        command.side_effect = ['Record Count : 24', rows]
+        self.assertEqual(boardcheck.check_repository(39001, 'test', hardware=True), 24)
         rows += 'QEMU_TMP105 | 0Ch | ok | 0.1 | 0 degrees C\n'
+        command.side_effect = ['Record Count : 25', rows]
+        with self.assertRaisesRegex(RuntimeError, 'Simulated'):
+            boardcheck.check_repository(39001, 'test', hardware=True)
         for listing in (rows.replace('REAR_FAN2_2', 'unknown'), rows.replace('0 degrees', '5 degrees')):
             command.side_effect = ['Record Count : 25', listing]
             with self.assertRaises(RuntimeError):

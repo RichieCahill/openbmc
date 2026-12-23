@@ -5,14 +5,16 @@ network=0
 full=0
 panel=0
 board=0
+hardware=0
 case ${1-} in
     --network) network=1; shift ;;
     --full) network=1; full=1; shift ;;
     --board) network=1; full=1; panel=1; board=1; shift ;;
+    --hardware) network=1; full=1; panel=1; board=1; hardware=1; shift ;;
     --panel) network=1; full=1; panel=1; shift ;;
 esac
 if (( $# < 1 || $# > 2 )); then
-    echo "Usage: $0 [--network|--full|--panel|--board] aspeed-bmc-asrock-epycd8-2t.dtb [kernel.config]" >&2
+    echo "Usage: $0 [--network|--full|--panel|--board|--hardware] aspeed-bmc-asrock-epycd8-2t.dtb [kernel.config]" >&2
     exit 2
 fi
 dtb=$1
@@ -26,8 +28,13 @@ expect() {
     fi
 }
 
-expect s / model 'ASRock EPYCD8-2T BMC (QEMU only)'
-expect s / compatible 'asrock,epycd8-2t-bmc-qemu aspeed,ast2500'
+if (( hardware )); then
+    expect s / model 'ASRock Rack EPYCD8-2T BMC'
+    expect s / compatible 'asrock,epycd8-2t-bmc aspeed,ast2500'
+else
+    expect s / model 'ASRock EPYCD8-2T BMC (QEMU only)'
+    expect s / compatible 'asrock,epycd8-2t-bmc-qemu aspeed,ast2500'
+fi
 expect x /memory@80000000 reg '80000000 10000000'
 expect s /chosen bootargs 'console=ttyS4,115200 earlycon'
 uart=/ahb/apb/serial@1e784000
@@ -182,7 +189,9 @@ for i in {0..13}; do
     bus=$(fdtget -t s "$dtb" /aliases "i2c$i")
     if (( i == 7 )); then
         expect s "$bus" status okay
-        [[ $(fdtget -l "$dtb" "$bus") == temperature-sensor@4d ]] || {
+        expected=temperature-sensor@4d
+        if (( hardware )); then expected=''; fi
+        [[ $(fdtget -l "$dtb" "$bus") == "$expected" ]] || {
             echo 'Unexpected I2C7 devices' >&2
             exit 1
         }
@@ -202,8 +211,10 @@ for i in {0..13}; do
         expect s "$bus" status disabled
     fi
 done
-expect s "$sensor_bus/temperature-sensor@4d" compatible national,lm75a
-expect x "$sensor_bus/temperature-sensor@4d" reg 4d
+if (( ! hardware )); then
+    expect s "$sensor_bus/temperature-sensor@4d" compatible national,lm75a
+    expect x "$sensor_bus/temperature-sensor@4d" reg 4d
+fi
 
 if (( $# == 2 )); then
     required=(MACH_ASPEED_G5 SERIAL_8250_CONSOLE MTD_OF_PARTS MTD_SPI_NOR
@@ -233,4 +244,4 @@ if (( $# == 2 )); then
         exit 1
     fi
 fi
-echo 'EPYCD8-2T QEMU artifact checks passed'
+echo 'EPYCD8-2T artifact checks passed'

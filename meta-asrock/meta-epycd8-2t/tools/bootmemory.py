@@ -45,14 +45,15 @@ def _one(pattern, log, label):
     return matches[0]
 
 
-def verify(log):
+def verify(log, hardware=False):
     """Require a fresh U-Boot report and check Linux and video memory bounds."""
     _, marker, boot = log.rpartition(b'U-Boot 20')
     start, handoff, linux = boot.partition(b'Starting kernel')
     if not marker or not handoff or b'EPYCD8 ECC initialization failed' in boot:
         raise RuntimeError('Missing successful EPYCD8 board memory initialization')
+    model = b'hardware trial' if hardware else b'board lab'
     if (_one(rb'^Model: (.+?)\r*$', start, 'board model')
-            != b'ASRock Rack EPYCD8-2T (board lab)'):
+            != b'ASRock Rack EPYCD8-2T (' + model + b')'):
         raise RuntimeError('Unexpected EPYCD8 board model')
     dram = _one(rb'^DRAM:\s+(.+?)\r*$', start, 'DRAM report')
     expected = (f'{USABLE} MiB (capacity:{CAPACITY} MiB, VGA:{VGA} MiB, '

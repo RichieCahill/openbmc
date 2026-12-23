@@ -1,0 +1,47 @@
+From: EPYCD8-2T bring-up <epycd8-2t@localhost>
+Subject: [PATCH] ARM: dts: aspeed: omit the virtual TMP105 on EPYCD8 hardware
+
+The EVB models a sensor at 0x4d. The physical bus has no verified LM75A
+there and the LM75 probe can change configuration. Keep the controller
+available and leave its downstream devices alone.
+
+Upstream-Status: Inappropriate [depends on local board patches]
+---
+--- a/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
++++ b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+@@ -5,8 +5,8 @@
+ #include <dt-bindings/gpio/aspeed-gpio.h>
+ 
+ / {
+-	model = "ASRock EPYCD8-2T BMC (QEMU only)";
+-	compatible = "asrock,epycd8-2t-bmc-qemu", "aspeed,ast2500";
++	model = "ASRock Rack EPYCD8-2T BMC";
++	compatible = "asrock,epycd8-2t-bmc", "aspeed,ast2500";
+ 
+ 	chosen {
+ 		stdout-path = &uart5;
+@@ -51,7 +51,7 @@
+ 	};
+ };
+ 
+-/* OpenBMC's 32 MiB static layout on the emulated BMC flash only. */
++/* OpenBMC's 32 MiB static layout on the BMC flash only. */
+ &fmc {
+ 	status = "okay";
+ 
+@@ -92,14 +92,9 @@
+ 	pinctrl-0 = <&pinctrl_rgmii1_default &pinctrl_mdio1_default>;
+ };
+ 
+-/* QEMU ast2500-evb models a TMP105 with an LM75-compatible interface. */
++/* Keep bus 7 available, without touching the emulator's TMP105 address. */
+ &i2c7 {
+ 	status = "okay";
+-
+-	temperature-sensor@4d {
+-		compatible = "national,lm75a";
+-		reg = <0x4d>;
+-	};
+ };
+ 
+ &adc {

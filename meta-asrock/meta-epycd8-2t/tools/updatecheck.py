@@ -5,6 +5,7 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -17,7 +18,8 @@ import sizecheck
 SIGNED = ('image-kernel', 'image-rofs', 'image-rwfs', 'image-u-boot', 'MANIFEST', 'publickey')
 MEMBERS = set(SIGNED) | {name + '.sig' for name in SIGNED} | {'image-full.sig'}
 MAX_BYTES = 30 << 20  # bmcweb request body limit
-PROFILES = {'board': 'org.openbmc.EPYCD8.QEMU.Board.Static32V1',
+PROFILES = {'hardware': 'org.openbmc.EPYCD8.Hardware.Static32V1',
+            'board': 'org.openbmc.EPYCD8.QEMU.Board.Static32V1',
             'panel': 'org.openbmc.EPYCD8.QEMU.Panel.Static32V1',
             'full': 'org.openbmc.EPYCD8.QEMU.Full.Static32V1',
             'network': 'org.openbmc.EPYCD8.QEMU.Network.Static32V1'}
@@ -69,6 +71,15 @@ def verify_signatures(files, trusted_key):
                 raise ValueError(f'invalid signature for {name}')
 
 
+def release(version):
+    """Mirror the hardware updater's canonical three unsigned components."""
+    values = version.split('.')
+    if (len(values) != 3 or any(not re.fullmatch(r'0|[1-9][0-9]{0,9}', value)
+                                 or int(value) > 0xffffffff for value in values)):
+        raise ValueError('Expected an EPYCD8 hardware release X.Y.Z')
+    return tuple(map(int, values))
+
+
 def check(archive: Path, trusted_key: Path, expected_profile=None) -> dict:
     layout = sizecheck.layout()
     if not archive.is_file() or archive.stat().st_size > MAX_BYTES:
@@ -101,6 +112,8 @@ def check(archive: Path, trusted_key: Path, expected_profile=None) -> dict:
     profile = next((p for p, name in PROFILES.items() if fields.get('CompatibleName') == name), None)
     if profile is None or (expected_profile is not None and profile != expected_profile):
         raise ValueError('Missing or incompatible EPYCD8 update profile')
+    if profile == 'hardware':
+        release(fields['version'])
     return {'version': fields['version'], 'machine': fields['MachineName'], 'profile': profile,
             'size_bytes': len(raw), 'sha256': sha256(raw).hexdigest()}
 
@@ -110,7 +123,7 @@ if __name__ == '__main__':
     parser.add_argument('archive', type=Path, help='signed .static.mtd.tar')
     parser.add_argument('trusted_key', type=Path,
                         help='independently obtained RSA public key (PEM)')
-    parser.add_argument('--profile', choices=PROFILES, help='require this signed QEMU profile')
+    parser.add_argument('--profile', choices=PROFILES, help='require this signed profile')
     args = parser.parse_args()
     try:
         print(json.dumps(check(args.archive, args.trusted_key, args.profile), indent=2))

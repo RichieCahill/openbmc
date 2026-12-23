@@ -10,7 +10,7 @@ IMAGE_FEATURES:remove:epycd8-2t = " \
     ${@'obmc-webui' if d.getVar('EPYCD8_FULL') != '1' else ''} \
 "
 # Select the PID controller directly to avoid pulling in a second fan stack.
-IMAGE_INSTALL:append:epycd8-2t = " phosphor-pid-control epycd8-lab"
+IMAGE_INSTALL:append:epycd8-2t = " phosphor-pid-control ${@'epycd8-thermal' if d.getVar('EPYCD8_HARDWARE') == '1' else 'epycd8-lab'}"
 
 # The BMC updater accepts the signed partition tar. The raw 32 MiB image
 # exceeds bmcweb's transfer limit and is never an update payload here.
@@ -24,6 +24,9 @@ EPYCD8_USERS = "usermod -p '!' root; useradd -M -s /sbin/nologin -G priv-admin,r
 EXTRA_USERS_PARAMS:append:epycd8-2t = "${@' ' + d.getVar('EPYCD8_USERS') if d.getVar('EPYCD8_NETWORK') == '1' else ''}"
 
 python __anonymous() {
+    if (d.getVar("MACHINE") == "epycd8-2t" and d.getVar("EPYCD8_HARDWARE") == "1"
+            and d.getVar("EPYCD8_BOARD") != "1"):
+        bb.fatal("EPYCD8_HARDWARE requires the complete board feature set")
     if (d.getVar("MACHINE") == "epycd8-2t" and d.getVar("EPYCD8_BOARD") == "1"
             and d.getVar("EPYCD8_PANEL") != "1"):
         bb.fatal("EPYCD8_BOARD requires EPYCD8_PANEL")
@@ -47,6 +50,14 @@ ROOTFS_POSTPROCESS_COMMAND:append:epycd8-2t = "${@' epycd8_clear_ipmi_defaults' 
 
 epycd8_clear_ipmi_defaults() {
     rm -f "${IMAGE_ROOTFS}${sysconfdir}/key_file" "${IMAGE_ROOTFS}${sysconfdir}/ipmi_pass"
+    if [ "${EPYCD8_HARDWARE}" = 1 ]; then
+        # Retain the standard User Manager policy format and PAM stack.
+        # Unlock automatically so a mistyped password cannot strand the unit.
+        pam="${IMAGE_ROOTFS}${sysconfdir}"
+        grep -q 'pam_faillock.so authfail' "$pam/pam.d/common-auth" || bbfatal "Missing PAM tally"
+        grep -q 'pam_faillock.so authsucc' "$pam/pam.d/common-auth" || bbfatal "Missing PAM unlock"
+        printf 'deny=5\nfail_interval=300\nunlock_time=60\n' > "$pam/security/faillock.conf"
+    fi
 }
 
 # Run after package installation. A mask installed by a package can cause

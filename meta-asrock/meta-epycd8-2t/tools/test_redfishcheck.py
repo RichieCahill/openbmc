@@ -54,6 +54,23 @@ class RedfishTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'changed after rejection'):
                     rf.exercise(*params)
 
+    def test_hardware_requires_verified_rejection_on_older_or_equal(self):
+        client = Mock()
+        client.request.return_value = (202, {})
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / 'flash').write_bytes(b'old')
+            with (patch.object(rf, 'check_task') as task,
+                  patch.object(rf, 'inspect_manager'),
+                  patch.object(rf, 'wait_boot', return_value=b'boot') as boot):
+                for version, outcome in (('1.9.0', 'downgrade'), ('1.10.0', 'same release')):
+                    result = rf.exercise(client, work, Mock(), '1.10.0', {}, (version, b'signed'),
+                                         False, False, 'mac', hardware=True)
+                    self.assertEqual(result['update'], outcome + ' rejected')
+                    self.assertTrue(task.call_args.args[-1])
+                    self.assertEqual(boot.call_args.args[-1], '1.10.0')
+                    self.assertTrue(result['unchanged_outside_rwfs'])
+
     def test_multipart(self):
         client = Mock()
         path = rf.UPDATE + '/update-multipart'

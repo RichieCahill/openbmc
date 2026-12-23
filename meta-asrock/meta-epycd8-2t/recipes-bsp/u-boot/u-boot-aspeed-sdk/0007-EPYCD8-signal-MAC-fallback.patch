@@ -1,0 +1,43 @@
+From: EPYCD8-2T bring-up <epycd8-2t@localhost>
+Subject: [PATCH] aspeed: signal an invalid EPYCD8 management MAC to Linux
+
+Select the per-unit systemd link policy only if neither the environment
+nor the dedicated EEPROM supplied a usable address. Never persist a
+random address to the bootloader environment or write to the EEPROM.
+
+Upstream-Status: Inappropriate [local hardware trial profile]
+---
+--- a/arch/arm/dts/ast2500-evb.dts
++++ b/arch/arm/dts/ast2500-evb.dts
+@@ -3,7 +3,7 @@
+ #include "ast2500-u-boot.dtsi"
+ 
+ / {
+-	model = "ASRock Rack EPYCD8-2T (board lab)";
++	model = "ASRock Rack EPYCD8-2T (hardware trial)";
+ 	compatible = "asrock,epycd8-2t-bmc", "aspeed,ast2500";
+ 
+ 	memory@80000000 {
+--- a/board/aspeed/evb_ast2500/evb_ast2500.c
++++ b/board/aspeed/evb_ast2500/evb_ast2500.c
+@@ -74,9 +74,18 @@
+ 	/* The second slot at 0x3f88 belongs to the shared LAN. */
+ 	if (i2c_get_chip_for_busnum(7, 0x51, 2, &chip) ||
+ 	    dm_i2c_read(chip, 0x3f80, mac, sizeof(mac)) ||
+-	    !is_valid_ethaddr(mac) || eth_env_set_enetaddr("ethaddr", mac))
++	    !is_valid_ethaddr(mac) || eth_env_set_enetaddr("ethaddr", mac)) {
++		const char *args = env_get("bootargs");
++		char buf[CONFIG_SYS_CBSIZE];
++		int len;
++
++		/* Leave the factory address alone whenever it is valid. */
++		len = snprintf(buf, sizeof(buf), "%s epycd8.mac_fallback=1",
++			       args ? args : CONFIG_BOOTARGS);
++		if (len < 0 || len >= sizeof(buf) || env_set("bootargs", buf))
++			puts("EPYCD8_ETH0 cannot request persistent fallback\n");
+ 		puts("EPYCD8_ETH0 fallback\n");
+-	else
++	} else
+ 		puts("EPYCD8_ETH0 eeprom\n");
+ 
+ 	return 0;

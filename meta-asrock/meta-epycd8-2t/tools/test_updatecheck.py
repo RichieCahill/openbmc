@@ -91,6 +91,22 @@ class UpdateCheckTests(unittest.TestCase):
                 updatecheck.check(self.archive, self.trusted, 'full')
         self.assertEqual(updatecheck.check(self.archive, self.trusted, 'network')['profile'], 'network')
 
+    def test_hardware_requires_dedicated_profile_and_numeric_release(self):
+        data = self.fixture['MANIFEST'].replace(b'.QEMU.Full.', b'.Hardware.')
+        for version in (b'1.0.0-lab2', b'1.0.0'):
+            manifest = data.replace(b'1.0.0-lab2', version)
+            files = {**self.fixture, 'MANIFEST': manifest, 'MANIFEST.sig': self.sign(manifest)}
+            files['image-full.sig'] = self.aggregate(files)
+            self.write(files)
+            with self.assertRaisesRegex(ValueError, 'profile'):
+                updatecheck.check(self.archive, self.trusted, 'board')
+            if version == b'1.0.0':
+                result = updatecheck.check(self.archive, self.trusted, 'hardware')
+                self.assertEqual(result['version'], '1.0.0')
+            else:
+                with self.assertRaisesRegex(ValueError, 'hardware release'):
+                    updatecheck.check(self.archive, self.trusted, 'hardware')
+
     def test_panel_has_separate_signed_compatibility(self):
         data = self.fixture['MANIFEST'].replace(b'.Full.', b'.Panel.')
         files = {**self.fixture, 'MANIFEST': data, 'MANIFEST.sig': self.sign(data)}

@@ -1,6 +1,8 @@
 # ASRock Rack EPYCD8-2T OpenBMC bring-up
 
-**QEMU only. Do not flash this image or submit it to a vendor updater.**
+**Experimental. No production-ready image.** All lab builds are for QEMU
+only. The separate [hardware profile](#experimental-hardware-profile)
+has no confirmed physical boot. Never submit these images to a vendor updater.
 This experimental machine models an AST2500 with 256 MiB of RAM and
 32 MiB of SPI NOR. It uses the OpenBMC ASPEED bootloader and kernel.
 The EVB bootloader, memory initialization and peripheral routing have
@@ -14,6 +16,117 @@ Redfish login, cooling requests, temperature monitoring, host power,
 KVM and signed BMC updates together. The original offline and
 [network](#network-lab) builds remain available for regression tests.
 The default build is offline.
+
+## Experimental hardware profile
+
+**No EPYCD8-2T hardware boot has been verified.** The hardware profile
+replaces the factory flash layout, including both AMI configuration regions.
+Keep it off a production board. It is a raw 32 MiB BMC image for controlled
+bring-up, incompatible with AMI's web flasher and HPM.1. Read the
+[hardware prerequisites](#before-any-hardware-trial) first.
+
+This profile includes Ethernet, HTTPS login, Redfish, browser KVM, host and
+LAN IPMI, full-duty fan control, onboard sensor support, panel control and
+signed updates. The following protections apply together.
+
+1. The hardware device tree, inventory and root filesystem omit the QEMU
+   TMP105 at bus 7 address `0x4d` and its polling service. The chassis is
+   `EPYCD8_2T`. Physical sensor routes remain candidates. The DIMM mux
+   wiring and temperature readings are still unverified.
+2. [Cooling readiness](recipes-phosphor/fans/README.md#hardware-supervisor)
+   expires after four seconds. Remote and automatic starts require two
+   good samples of PWM0–3 register settings while the host is off. Fan
+   headers may be unpowered then. While running, primary tachs and CPU
+   temperature must also be healthy. A cycle checks both phases.
+   Physical buttons bypass this interlock. Controller settings cannot
+   prove airflow.
+3. The [panel driver](recipes-phosphor/chassis/README.md) checks power-good
+   for stability and waits for a held button to be released before newly
+   routing it. A rejected request is never queued for later.
+4. The independent thermal service monitors the four primary tachs and
+   CPU TSI. It flags missing or slow fans below 100 RPM after 15 seconds
+   of spin-up. Five consecutive valid CPU readings at or above 95 °C
+   trigger one graceful shutdown request. Missing readings alone do not
+   shut down the host. The host OS can ignore the request. The kernel
+   continues to request full duty. Maintain independent cooling.
+5. A valid dedicated MAC takes priority. If the environment and EEPROM
+   cannot supply one, U-Boot signals Linux to select a locally administered
+   address generated once per private image. The link file is retained by
+   signed updates. Never clone a personalized image onto a second machine.
+6. The [updater](recipes-phosphor/flash/README.md) checks the signature,
+   `org.openbmc.EPYCD8.Hardware.Static32V1` and a strictly increasing
+   numeric `X.Y.Z` release against the running read-only filesystem.
+   Direct writes bypass the updater. There is no second bank.
+7. The web and Redfish administrator starts with an individual password.
+   Five PAM failures within five minutes lock the account for 60 seconds.
+   An independent [LANplus limit](recipes-phosphor/ipmi/README.md) counts
+   failed or abandoned challenges per IPMI user on the same schedule.
+   Lost packets can cause a temporary pause. Use a separate IPMI-only
+   Operator and an isolated network. Login limits and full-duty requests
+   cannot guarantee safety or availability.
+
+### Build and check in a VM
+
+Use a fresh build directory with the same dependencies as the
+[board lab](#board-lab). Create a dedicated signing key once, protect it
+offline, and reuse that hardware key for subsequent releases. Pin its public
+half independently. Never share a key with any lab profile. The example
+creates two disposable versions to exercise the updater.
+
+```bash
+layer="$PWD/meta-asrock/meta-epycd8-2t"
+trial=$(mktemp -d "$HOME/epycd8-trial.XXXXXXXX")
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$trial/Hardware.priv"
+chmod 600 "$trial/Hardware.priv"
+key="$trial/Hardware.pem"
+openssl pkey -in "$trial/Hardware.priv" -pubout -out "$key"
+. setup epycd8-2t "$trial/build"
+for version in 1.6.2 1.6.3; do
+    cat >conf/hardware.conf <<CONFIG
+EPYCD8_HARDWARE = "1"
+SIGNING_KEY = "$trial/Hardware.priv"
+VERSION_ID:pn-os-release = "$version"
+CONFIG
+    bitbake -R conf/hardware.conf obmc-phosphor-image || break
+    cp -a tmp/deploy/images/epycd8-2t "$trial/$version"
+done
+first="$trial/1.6.2"
+latest="$trial/1.6.3"
+archive=obmc-phosphor-image-epycd8-2t.static.mtd.tar
+python3 -B "$layer/tools/sizecheck.py" "$latest"
+bash "$layer/recipes-kernel/linux/check-dtb.sh" --hardware "$latest/aspeed-bmc-asrock-epycd8-2t.dtb"
+python3 -B "$layer/tools/updatecheck.py" "$latest/$archive" "$key" --profile hardware
+check="$layer/tools/redfishcheck.py"
+python3 -B "$check" "$latest" "$key" --hardware
+python3 -B "$check" "$first" "$key" --hardware --eeprom absent --update "$latest/$archive"
+python3 -B "$check" "$latest" "$key" --hardware --update "$first/$archive"
+python3 -B "$check" "$first" "$key" --hardware --update "$latest/$archive" --reject-test
+```
+
+The VM uses a private network namespace, generated credentials and
+emulated buttons. QEMU lacks PWM readback. Expect HTTP 409 on a start
+request and released outputs. The test then simulates an independent
+physical start, waits for tach and temperature alarms, checks that a
+power cycle is refused and observes a graceful shutdown pulse. An update
+must boot, retain the login and address, and pass management checks again.
+A downgrade or damaged signature must leave every byte outside rwfs
+unchanged. A KVM handshake cannot verify physical video or keyboard input.
+
+The generic build output has locked logins. To create one private trial
+image, choose a certificate name matching the intended management DNS
+record and use a new directory under an owner-only parent. Provisioning
+does not configure DNS or reserve a DHCP address.
+
+```bash
+python3 -B "$layer/tools/boardprovision.py" "$latest/$archive" "$key" \
+    "$trial/private" --hardware --hostname epycd8-2t
+```
+
+Protect `EPYCD8-2T-EXPERIMENTAL.mtd`, `admin.json` and the signing key.
+Use `cert.pem` to verify HTTPS. Root stays locked. The personalized raw
+image contains secrets. For subsequent in-system updates use a newer
+signed `.static.mtd.tar` with the same hardware identity and signing key.
+Keep the raw image out of the update API.
 
 ## Build and test
 
@@ -546,7 +659,7 @@ authenticate firmware or establish hardware compatibility.
 
 ## Before any hardware trial
 
-The QEMU layout overlaps both AMI configuration regions. A raw write
+The 32 MiB OpenBMC layout overlaps both AMI configuration regions. A raw write
 would destroy those copies. The signed update checks run only inside
 OpenBMC and cannot protect against an external flash writer.
 
@@ -570,5 +683,5 @@ Establish independent recovery and a verified backup of the board's own
 flash, including per-board identity and network data. Confirm the NOR part,
 straps, DRAM setup, I²C buses, fan tachometer and PWM mapping, fail-safe
 cooling, host power signals and polarities, Ethernet routing, VGA capture
-and USB HID wiring. A hardware profile will need its own configuration
-and validation. Removing the service masks alone is unsafe.
+and USB HID wiring. The hardware profile still needs physical validation.
+Service availability in QEMU cannot establish electrical safety.

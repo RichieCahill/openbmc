@@ -1,0 +1,29 @@
+From: EPYCD8-2T hardware bring-up <epycd8-2t@localhost>
+Subject: [PATCH] power-control: guard both phases of a hardware power cycle
+
+Give the panel the original intent of a shutdown so it can check cooling
+before taking a live host down for a requested cycle. The second phase
+is still subject to a separate check at the time of the restart.
+
+Upstream-Status: Inappropriate [EPYCD8 hardware panel ABI]
+---
+--- a/src/power_control.cpp
++++ b/src/power_control.cpp
+@@ -457,7 +457,7 @@
+ // hardware ownership independent of the lifetime of this service.
+ static bool submitPanelRequest(Event event, bool fromDbus = false)
+ {
+-    auto cmd = panel::command(powerState, event);
++    auto cmd = panel::hardwareCommand(powerState, event);
+     const int error = cmd.empty() ? EAGAIN : panel::submit(cmd);
+     if (error != 0)
+     {
+@@ -470,7 +470,7 @@
+                    getEventName(event), "ERRNO", error);
+         return false;
+     }
+-    if (cmd == "force-off")
++    if (cmd == "force-off" || cmd == "cycle")
+     {
+         forceOffDeadline = std::chrono::steady_clock::now() +
+                            std::chrono::seconds(12);

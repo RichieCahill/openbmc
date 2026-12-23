@@ -21,7 +21,7 @@ KVM = '/kvm/0'
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 
-def check_units(rofs, board=False):
+def check_units(rofs, board=False, hardware=False):
     """A package can be installed with a systemd mask or no enable link."""
     listing = subprocess.check_output(['unsquashfs', '-ll', rofs], text=True)
     links = {}
@@ -39,6 +39,22 @@ def check_units(rofs, board=False):
             raise ValueError('Unexpected shared IPMI credentials in board image')
         required += ('phosphor-ipmi-host.service', 'phosphor-ipmi-kcs@ipmi-kcs3.service',
                      'phosphor-ipmi-net@eth0.service', 'phosphor-ipmi-net@eth0.socket')
+    if hardware:
+        required += ('epycd8-thermal.service',)
+        if 'epycd8-lab' in listing:
+            raise ValueError('Unexpected lab service in hardware profile')
+
+        def read(path):
+            return subprocess.check_output(['unsquashfs', '-cat', rofs, path], text=True)
+
+        policy = read('etc/security/faillock.conf')
+        if {line.replace(' ', '') for line in policy.splitlines() if line and not line.startswith('#')} != {
+                'deny=5', 'fail_interval=300', 'unlock_time=60'}:
+            raise ValueError('Missing hardware login policy')
+        config = json.loads(read('usr/share/entity-manager/configurations/epycd8-2t-board.json'))
+        if config['Name'] != 'EPYCD8_2T' or any(e.get('Bus') == 7 or e.get('Type') == 'LM75A'
+                                                for e in config['Exposes']):
+            raise ValueError('Unexpected hardware inventory or simulated sensor')
     for unit in required:
         template = re.sub(r'@[^.]+\.', '@.', unit)
         if any(links.get(f'{base}/systemd/system/{name}') == '/dev/null'
@@ -148,36 +164,62 @@ def dashboard(client, password):
 RAILS = ('3VSB', '5VSB', 'VCPU', 'VSOC', 'VCCM_ABCD', 'VCCM_EFGH', 'BAT', '3V', '5V', '12V')
 
 
-def sensors(client, board=False):
+def sensors(client, board=False, hardware=False):
+    path = SENSORS.replace('_QEMU', '') if hardware else SENSORS
     expected = {'fantach_' + fan + suffix for fan in FANS for suffix in ('', '_2')}
     if board:
         expected |= {'voltage_' + name for name in RAILS}
     else:
         expected |= {'voltage_ADC%d_Input' % i for i in (*range(6), *range(11, 15))}
     pwms = [f'fanpwm_PWM{i}' for i in range(4)]
-    expected.update([*pwms, 'temperature_QEMU_TMP105'])
+    expected.update(pwms)
+    if not hardware:
+        expected.add('temperature_QEMU_TMP105')
     deadline = time.monotonic() + 60
     while True:
-        status, collection = client.request(SENSORS)
-        missing = expected - {member['@odata.id'].split('/')[-1]
-                              for member in collection.get('Members', [])}
+        # Enumerating the entire collection can exceed a single HTTPS
+        # timeout on an emulated ARM core. Retry just this read within
+        # the original deadline, never a power or update operation.
+        try:
+            status, collection = client.request(path)
+        except TimeoutError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(2)
+            continue
+        names = {member['@odata.id'].split('/')[-1] for member in collection.get('Members', [])}
+        if hardware and 'temperature_QEMU_TMP105' in names:
+            raise RuntimeError('Unexpected simulated temperature on hardware')
+        missing = expected - names
         if status == 200 and not missing:
             break
         if time.monotonic() >= deadline:
             raise RuntimeError(f'Incomplete sensor list (HTTP {status}): {sorted(missing)}')
         time.sleep(2)
     for name in pwms:
-        entry = client.get(SENSORS + '/' + name)
+        entry = client.get(path + '/' + name)
         if entry.get('Reading') != 100 or entry.get('ReadingUnits') != '%':
             raise RuntimeError(f'Expected full duty request on {name}')
-    temp = client.get(SENSORS + '/temperature_QEMU_TMP105')
+    if hardware:
+        return {'pwm_requests_percent': [100] * 4, 'tach_objects': 8, 'adc_objects': 10,
+                'emulated_sensor_present': False, 'physical_cooling_tested': False}
+    temp = client.get(path + '/temperature_QEMU_TMP105')
     if temp.get('Reading') != 0 or temp.get('ReadingUnits') != 'Cel':
         raise RuntimeError('Expected the default QEMU TMP105 sample')
     return {'pwm_requests_percent': [100] * 4, 'tach_objects': 8, 'adc_objects': 10,
             'emulated_temperature_celsius': temp['Reading'], 'physical_cooling_tested': False}
 
 
-def verify(client, work, password, panel_stream=None, board=False):
+def verify(client, work, password, panel_stream=None, board=False, hardware=False):
+    if hardware:
+        policy = client.get('/redfish/v1/AccountService')
+        threshold = policy.get('AccountLockoutThreshold')
+        duration = policy.get('AccountLockoutDuration')
+        if (threshold, duration) != (5, 60):
+            raise RuntimeError(f'Unexpected lockout policy: {threshold}, {duration}')
+        return {'dashboard': dashboard(client, password), 'sensors': sensors(client, board, True),
+                'lockout_threshold': threshold, 'lockout_seconds': duration,
+                'host_power': panelcheck.interlock(client, work, panel_stream)}
     return {'dashboard': dashboard(client, password), 'sensors': sensors(client, board),
             'host_power': (fullpower.exercise_power(client, work) if panel_stream is None
                            else panelcheck.exercise(client, work, panel_stream))}

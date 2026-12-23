@@ -26,7 +26,7 @@ def provision(work, cow, case):
             stream.write(data)
 
     mac = address.hex(':')
-    if case != 'valid':
+    if case != 'valid' and cow is not None:
         # No EEPROM or an invalid slot leaves U-Boot's random fallback.
         # Preserve the original lab's per-instance Linux address on reboot.
         network = cow / 'systemd/network'

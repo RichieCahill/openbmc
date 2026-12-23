@@ -99,3 +99,22 @@ class FullTests(unittest.TestCase):
         members.pop()
         with self.assertRaisesRegex(RuntimeError, 'FRNT_FAN1_2'):
             full.sensors(client)
+
+    @patch.object(full, 'time')
+    def test_hardware_sensor_timeout_and_unexpected_lab_probe(self, clock):
+        client = Mock()
+        path = '/redfish/v1/Chassis/EPYCD8_2T/Sensors'
+        names = [f'fanpwm_PWM{i}' for i in range(4)] + ['voltage_' + rail for rail in full.RAILS]
+        names += ['fantach_' + f + suffix for f in full.FANS for suffix in ('', '_2')]
+        members = [{'@odata.id': path + '/' + name} for name in names]
+        valid = (200, {'Members': members})
+        client.request.side_effect = [TimeoutError(), valid, valid, TimeoutError()]
+        clock.monotonic.side_effect = [0, 15, 30, 35, 100]
+        client.get.return_value = {'Reading': 100, 'ReadingUnits': '%'}
+        self.assertFalse(full.sensors(client, True, True)['emulated_sensor_present'])
+        client.request.assert_called_with(path)
+        members.append({'@odata.id': path + '/temperature_QEMU_TMP105'})
+        with self.assertRaisesRegex(RuntimeError, 'simulated'):
+            full.sensors(client, True, True)
+        with self.assertRaises(TimeoutError):
+            full.sensors(client, True, True)

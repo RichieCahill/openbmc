@@ -1,0 +1,26 @@
+[Unit]
+Description=EPYCD8 independent cooling and CPU temperature supervisor
+After=dbus.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=@BINDIR@/epycd8-thermal
+Restart=always
+RestartSec=1s
+WatchdogSec=8s
+TimeoutStartSec=10s
+TimeoutStopSec=3s
+RuntimeDirectory=epycd8-thermal
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StandardError=journal+console
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

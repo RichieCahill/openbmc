@@ -80,6 +80,18 @@ int main()
         }
     }
 
+    using panel::hardwareCommand;
+    assert(hardwareCommand(on, powerCycleRequest) == "cycle");
+    assert(hardwareCommand(on, gracefulPowerCycleRequest) == "soft-cycle");
+    assert(hardwareCommand(on, powerOffRequest) == "force-off");
+    assert(hardwareCommand(on, gracefulPowerOffRequest) == "soft-off");
+    assert(hardwareCommand(gracefulTransitionToOff, powerCycleRequest) == "cycle");
+    assert(hardwareCommand(gracefulTransitionToOff, gracefulPowerCycleRequest).empty());
+    assert(hardwareCommand(cycleOff, powerCycleTimerExpired) == "on");
+    assert(hardwareCommand(off, powerOnRequest) == "on");
+    assert(hardwareCommand(on, resetRequest) == "reset");
+    assert(hardwareCommand(off, powerCycleRequest).empty());
+
     // Missing or malformed feedback is never treated as power-off.
     assert(!panel::powerGood().has_value());
     for (auto value : {"", "1", "2\n", "00\n", "1\n0", " 1\n"})
@@ -93,7 +105,7 @@ int main()
     assert(panel::powerGood() == true);
 
     assert(panel::submit("on") == ENOENT);
-    for (auto value : {"on", "soft-off", "force-off", "reset"})
+    for (auto value : {"on", "soft-off", "force-off", "reset", "cycle", "soft-cycle"})
     {
         std::ofstream("command").close();
         assert(panel::submit(value) == 0);

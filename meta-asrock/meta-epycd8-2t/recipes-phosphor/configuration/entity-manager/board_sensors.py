@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Apply EPYCD8 02.20.00 sensor routing to the full Entity Manager record."""
 
+import argparse
 import json
-import sys
 from pathlib import Path
 
 # Physical channel, factory label, divider numerator/denominator as used
@@ -31,8 +31,17 @@ TEMPS = (
 )
 
 
-def board(config):
+def board(config, hardware=False):
     entries = config['Exposes']
+    if hardware:
+        # Refuse a changed fixture or an unreviewed bus 7 client. The LM75A
+        # driver may write to the responding chip during its probe.
+        fixture = {'Name': 'QEMU_TMP105', 'Bus': 7, 'Address': '0x4d',
+                   'Type': 'LM75A', 'PowerState': 'Always'}
+        entries.remove(fixture)
+        if any(e.get('Bus') == 7 or e.get('Type') == 'LM75A' for e in entries):
+            raise ValueError('Unexpected I2C7 or simulated sensor entry')
+        config['Name'] = 'EPYCD8_2T'
     adcs = [entry for entry in entries if entry['Type'] == 'ADC']
     for index, (adc, rail) in enumerate(zip(adcs, RAILS, strict=True)):
         channel, name, numerator, denominator, step, *counts = rail
@@ -68,5 +77,10 @@ def board(config):
 
 
 if __name__ == '__main__':
-    data = board(json.loads(Path(sys.argv[1]).read_text()))
-    Path(sys.argv[2]).write_text(json.dumps(data, indent=4, sort_keys=True) + '\n')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--hardware', action='store_true')
+    args = parser.parse_args()
+    data = board(json.loads(args.source.read_text()), args.hardware)
+    args.output.write_text(json.dumps(data, indent=4, sort_keys=True) + '\n')

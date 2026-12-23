@@ -7,8 +7,17 @@ EPYCD8_UPDATE_PATCHES = " \
 "
 SRC_URI:append:epycd8-2t = "${@d.getVar('EPYCD8_UPDATE_PATCHES') if d.getVar('EPYCD8_NETWORK') == '1' else ''}"
 
+EPYCD8_HARDWARE_UPDATE_PATCHES = " \
+    file://0004-Require-newer-EPYCD8-hardware-releases.patch \
+    file://epycd8-release.hpp \
+"
+SRC_URI:append:epycd8-2t = "${@d.getVar('EPYCD8_HARDWARE_UPDATE_PATCHES') if d.getVar('EPYCD8_HARDWARE') == '1' else ''}"
+
 # Bind the check to the running build, independently of the upload.
 do_configure:prepend:epycd8-2t() {
+    if [ "${EPYCD8_HARDWARE}" = 1 ]; then
+        install -m 0644 "${UNPACKDIR}/epycd8-release.hpp" "${S}/bmc/epycd8-release.hpp"
+    fi
     if [ "${EPYCD8_NETWORK}" = 1 ]; then
         sed -i 's/@EPYCD8_PROFILE@/${EPYCD8_UPDATE_PROFILE}/g' "${S}/bmc/activation.cpp"
         grep -Fq 'profiles.front() != "${EPYCD8_UPDATE_PROFILE}"' "${S}/bmc/activation.cpp" || \

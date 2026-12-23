@@ -70,4 +70,21 @@ constexpr std::string_view command(State state, Event event)
             return {};
     }
 }
+
+// Hardware distinguishes a requested restart from a standalone shutdown.
+// The kernel can then require cooling readiness before both cycle phases.
+template <typename State, typename Event>
+constexpr std::string_view hardwareCommand(State state, Event event)
+{
+    auto op = command(state, event);
+    if (op == "force-off" && event == Event::powerCycleRequest)
+    {
+        return "cycle";
+    }
+    if (op == "soft-off" && event == Event::gracefulPowerCycleRequest)
+    {
+        return "soft-cycle";
+    }
+    return op;
+}
 } // namespace power_control::panel

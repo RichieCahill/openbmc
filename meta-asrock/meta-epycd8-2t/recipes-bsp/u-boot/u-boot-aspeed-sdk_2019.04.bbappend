@@ -7,3 +7,4 @@ EPYCD8_BOARD_BOOT = " \
     file://0006-EPYCD8-start-fans.patch \
 "
 SRC_URI:append:epycd8-2t = "${@d.getVar('EPYCD8_BOARD_BOOT') if d.getVar('EPYCD8_BOARD') == '1' else ''}"
+SRC_URI:append:epycd8-2t = "${@' file://0007-EPYCD8-signal-MAC-fallback.patch' if d.getVar('EPYCD8_HARDWARE') == '1' else ''}"

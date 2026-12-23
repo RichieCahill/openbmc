@@ -1,0 +1,312 @@
+From: EPYCD8-2T hardware bring-up <epycd8-2t@localhost>
+Subject: [PATCH] gpio: guard EPYCD8 panel transitions and cooling readiness
+
+Require stable power-good and a fresh cooling lease for new starts.
+Recheck the button before restoring pass-through and defer connection
+while held, with both outputs released. Retry routing only, never a pulse.
+
+Upstream-Status: Inappropriate [EPYCD8 hardware bring-up]
+---
+--- a/drivers/gpio/gpio-epycd8-panel.c
++++ b/drivers/gpio/gpio-epycd8-panel.c
+@@ -2,7 +2,9 @@
+ /* ASRock Rack EPYCD8, AST2500. The device owns both button pairs.
+  * Do not export normal outputs or replay physical button edges in software.
+  */
++#include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/ktime.h>
+ #include <linux/gpio/driver.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/module.h>
+@@ -23,6 +25,10 @@
+ #define SD2		BIT(1)
+ 
+ struct panel {
++	struct pinctrl *pins;
++	struct pinctrl_state *buttons;
++	u64 cooling_until;
++	bool starting, waiting;
+ 	struct regmap *scu;
+ 	struct gpio_descs *lines;
+ 	struct gpio_desc *good;
+@@ -62,6 +68,32 @@
+ 	return 0;
+ }
+ 
++/* GPIO reads do not sleep, but all callers are in process context.
++ * Reject instability before driving a line. For a status read allow a
++ * transition to settle within five attempts, never guessing a new state.
++ */
++static int stable_level(struct gpio_desc *line, bool status)
++{
++	int same = 0, last = -1;
++
++	for (int i = 0; i < (status ? 5 : 3); i++) {
++		int value = gpiod_get_value(line);
++
++		if (value < 0)
++			return value;
++		if (value != last) {
++			if (same && !status)
++				return -EAGAIN;
++			last = value;
++			same = 0;
++		}
++		if (++same == 3)
++			return value;
++		usleep_range(10000, 12000);
++	}
++	return -EAGAIN;
++}
++
+ static int buttons_idle(struct panel *p)
+ {
+ 	/* Both inputs are active low. Treat any read error as busy. */
+@@ -82,32 +114,77 @@
+ 	if (p->bank)
+ 		return (pairs & OTHER_PAIRS) == OTHER_PAIRS ? 0 : -EBUSY;
+ 	for (int i = 0; i < 2; i++)
++		if (!(pairs & BIT(8 + i)) && stable_level(p->lines->desc[2 * i], false) != 0)
++			return -EBUSY;
++	/* The first pair could have changed while we checked the second. */
++	for (int i = 0; i < 2; i++)
+ 		if (!(pairs & BIT(8 + i)) && gpiod_get_value(p->lines->desc[2 * i]) != 0)
+ 			return -EBUSY;
+ 	return 0;
+ }
+ 
+-/* Called under lock. Always attempt every recovery step, even after an error. */
++/* A pending button has no software-driven output. Only retry the mux,
++ * never the pulse. Initial selection leaves existing routes untouched.
++ */
++static void connect_buttons(struct panel *p)
++{
++	int err;
++
++	if (inputs(p)) {
++		err = -EIO;
++		goto done;
++	}
++	if (p->starting) {
++		err = can_route(p);
++		if (!err)
++			err = pinctrl_select_state(p->pins, p->buttons);
++	} else {
++		unsigned int bit = BIT(8 + p->output / 2);
++
++		err = -EBUSY;
++		if (stable_level(p->lines->desc[p->output - 1], false) == 0) {
++			err = regmap_set_bits(p->scu, ROUTE, bit);
++			if (!err && p->bank)
++				err = regmap_set_bits(p->scu, STRAP, GPID);
++		}
++	}
++	if (err == -EBUSY) {
++		if (!p->waiting)
++			pr_warn("EPYCD8_PANEL waiting for released buttons\n");
++		p->waiting = true;
++		if (p->stopping || queue_delayed_work(system_highpri_wq,
++						     &p->release, msecs_to_jiffies(100)))
++			return;
++	}
++	if (!err)
++		err = check_mux(p, 0);
++done:
++	if (err) {
++		p->fault = true;
++		pr_err("EPYCD8_PANEL routing failed, refusing further requests\n");
++	} else if (p->starting || p->waiting) {
++		pr_info("EPYCD8_PANEL ready\n");
++	}
++	p->waiting = p->starting = false;
++	p->output = 0;
++}
++
++/* Release the output even when the physical button is held or unreadable. */
+ static void restore(struct panel *p, bool driven)
+ {
+ 	struct gpio_desc *out = p->lines->desc[p->output];
+-	unsigned int bit = BIT(8 + p->output / 2);
+ 	int err = 0;
+ 
+ 	if (driven) {
+ 		err = gpiod_set_raw_value(out, 1);
+ 		err |= gpiod_direction_input(out);
+ 	}
+-	err |= regmap_set_bits(p->scu, ROUTE, bit);
+-	if (p->bank)
+-		err |= regmap_set_bits(p->scu, STRAP, GPID);
+-	err |= check_mux(p, 0);
+-	err |= inputs(p);
+ 	if (err) {
+ 		p->fault = true;
+ 		pr_err("EPYCD8_PANEL release failed, refusing further requests\n");
+ 	}
+-	p->output = 0;
++	p->force = false;
++	connect_buttons(p);
+ }
+ 
+ static void release_work(struct work_struct *work)
+@@ -116,13 +193,20 @@
+ 	unsigned long now, step;
+ 
+ 	guard(mutex)(&p->lock);
+-	now = jiffies;
+-	if (!p->stopping && p->force && time_before(now, p->deadline) &&
+-	    gpiod_get_value(p->good) == 1) {
++	if (p->waiting) {
++		connect_buttons(p);
++		return;
++	}
++	if (!p->stopping && p->force && time_before(jiffies, p->deadline) &&
++	    stable_level(p->good, false) == 1) {
++		now = jiffies;
++		if (!time_before(now, p->deadline))
++			goto release;
+ 		step = min_t(unsigned long, HZ, p->deadline - now);
+ 		if (queue_delayed_work(system_highpri_wq, &p->release, step))
+ 			return;
+ 	}
++release:
+ 	restore(p, true);
+ }
+ 
+@@ -130,32 +214,56 @@
+ 			       char *buf)
+ {
+ 	struct panel *p = dev_get_drvdata(dev);
+-	int good = gpiod_get_value(p->good);
++	int good = stable_level(p->good, true);
+ 
+ 	return good < 0 ? good : sysfs_emit(buf, "%d\n", good);
+ }
+ static DEVICE_ATTR_RO(power_good);
+ 
++/* A write from the independent cooling monitor expires even if its
++ * process hangs. Use boottime so a 32-bit jiffies wrap cannot revive it.
++ */
++static ssize_t cooling_ready_store(struct device *dev, struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct panel *p = dev_get_drvdata(dev);
++
++	guard(mutex)(&p->lock);
++	p->cooling_until = 0;
++	if (memchr(buf, '\0', count) || (!sysfs_streq(buf, "1") && !sysfs_streq(buf, "0")))
++		return -EINVAL;
++	if (p->stopping)
++		return -EIO;
++	if (buf[0] == '1')
++		p->cooling_until = ktime_get_boottime_ns() + 4ULL * NSEC_PER_SEC;
++	return count;
++}
++static DEVICE_ATTR_WO(cooling_ready);
++
+ static ssize_t command_store(struct device *dev, struct device_attribute *attr,
+ 			     const char *buf, size_t count)
+ {
+ 	struct panel *p = dev_get_drvdata(dev);
+ 	bool on = sysfs_streq(buf, "on");
+-	bool force = sysfs_streq(buf, "force-off");
++	bool cycle = sysfs_streq(buf, "cycle") || sysfs_streq(buf, "soft-cycle");
++	bool force = sysfs_streq(buf, "force-off") || sysfs_streq(buf, "cycle");
+ 	bool reset = sysfs_streq(buf, "reset");
+ 	unsigned int bit = reset ? BIT(9) : BIT(8);
+ 	struct gpio_desc *out;
+ 	int ret;
+ 
+-	if (memchr(buf, '\0', count) || (!on && !force && !reset && !sysfs_streq(buf, "soft-off")))
++	if (memchr(buf, '\0', count) || (!on && !cycle && !force && !reset &&
++					  !sysfs_streq(buf, "soft-off")))
+ 		return -EINVAL;
+ 
+ 	guard(mutex)(&p->lock);
+ 	if (p->fault || p->stopping)
+ 		return -EIO;
+-	if (p->output || inputs(p) || buttons_idle(p) || check_mux(p, 0))
++	if (p->waiting || p->output || inputs(p) || buttons_idle(p) || check_mux(p, 0))
+ 		return -EBUSY;
+-	if (gpiod_get_value(p->good) != !on)
++	if (stable_level(p->good, false) != !on || buttons_idle(p))
++		return -EAGAIN;
++	if ((on || cycle) && ktime_get_boottime_ns() >= p->cooling_until)
+ 		return -EAGAIN;
+ 
+ 	p->output = reset ? 3 : 1;
+@@ -167,7 +275,8 @@
+ 		ret = check_mux(p, bit);
+ 	if (!ret)
+ 		ret = buttons_idle(p);
+-	if (!ret && gpiod_get_value(p->good) != !on)
++	if (!ret && (gpiod_get_value(p->good) != !on ||
++		     ((on || cycle) && ktime_get_boottime_ns() >= p->cooling_until)))
+ 		ret = -EAGAIN;
+ 	if (ret) {
+ 		restore(p, false);
+@@ -201,6 +310,7 @@
+ 
+ static struct attribute *panel_attrs[] = {
+ 	&dev_attr_command.attr,
++	&dev_attr_cooling_ready.attr,
+ 	&dev_attr_power_good.attr,
+ 	NULL,
+ };
+@@ -215,14 +325,23 @@
+ 	mutex_unlock(&p->lock);
+ 	cancel_delayed_work_sync(&p->release);
+ 	guard(mutex)(&p->lock);
+-	if (p->output)
++	if (p->waiting)
++		connect_buttons(p);
++	else if (p->output)
+ 		restore(p, true);
+ }
+ 
++/* Also cancel initial retries if creating the sysfs group fails at bind. */
++static void cancel_panel_work(void *data)
++{
++	struct panel *p = data;
++
++	cancel_delayed_work_sync(&p->release);
++}
++
+ static int panel_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+-	struct pinctrl *pins;
+ 	struct panel *p;
+ 	unsigned int sd, strap;
+ 	int ret;
+@@ -254,18 +373,20 @@
+ 		return dev_err_probe(dev, PTR_ERR(p->good), "AB1\n");
+ 	if (gpiod_is_active_low(p->good) || gpiod_cansleep(p->good))
+ 		return -EINVAL;
+-	ret = can_route(p);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "EPYCD8_PANEL unsafe initial route\n");
+-	pins = devm_pinctrl_get_select(dev, "buttons");
+-	if (IS_ERR(pins))
+-		return dev_err_probe(dev, PTR_ERR(pins), "panel pinctrl\n");
+-	ret = check_mux(p, 0);
++	p->pins = devm_pinctrl_get(dev);
++	if (IS_ERR(p->pins))
++		return dev_err_probe(dev, PTR_ERR(p->pins), "panel pinctrl\n");
++	p->buttons = pinctrl_lookup_state(p->pins, "buttons");
++	if (IS_ERR(p->buttons))
++		return dev_err_probe(dev, PTR_ERR(p->buttons), "panel buttons\n");
++	ret = devm_add_action_or_reset(dev, cancel_panel_work, p);
+ 	if (ret)
+-		return dev_err_probe(dev, ret, "unexpected panel mux\n");
++		return ret;
+ 	platform_set_drvdata(pdev, p);
+-	dev_info(dev, "EPYCD8_PANEL ready\n");
+-	return 0;
++	guard(mutex)(&p->lock);
++	p->starting = true;
++	connect_buttons(p);
++	return p->fault ? -EIO : 0;
+ }
+ 
+ static const struct of_device_id panel_of_match[] = {

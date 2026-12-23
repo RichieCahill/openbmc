@@ -223,3 +223,22 @@ class PanelCheckTests(unittest.TestCase):
         self.assertTrue(result['pulses'][-2]['host_unresponsive'])
         self.assertAlmostEqual(result['pulses'][-1]['observed_low_seconds'], 7, delta=0.03)
         json.dumps(result)
+
+    def test_hardware_refuses_start_and_cycle_but_allows_shutdown(self):
+        off = b'EPYCD8_THERMAL power=0 pwm=0 ready=0 cpu_mC=-1 missing_tach=0 stalled=0 faults=0x2'
+        running = b'EPYCD8_THERMAL power=1 pwm=0 ready=0 cpu_mC=-1 missing_tach=0xf stalled=0 faults=0xe'
+        self.console.write_bytes(BOOT + off + b'\n' + running)
+        self.patch(panel, '_idle')
+        self.patch(panel, '_wait_state')
+        self.patch(panel, '_inject')
+        self.patch(panel, '_pulse').return_value = 1.01
+        post = self.patch(panel, '_post')
+        post.side_effect = [reply(409), reply(409), reply()]
+        result = panel.interlock(self.client, self.work, self.stream)
+        self.assertEqual(result['cycle_with_missing_feedback_http'], 409)
+        self.assertEqual([c.args[-1] for c in post.call_args_list],
+                         ['On', 'PowerCycle', 'GracefulShutdown'])
+        self.console.write_bytes(BOOT + off + b'\nU-Boot 2019.04\n' + running)
+        with self.assertRaisesRegex(RuntimeError, 'supervisor'):
+            panel.interlock(self.client, self.work, self.stream)
+        self.assertEqual(post.call_count, 3)

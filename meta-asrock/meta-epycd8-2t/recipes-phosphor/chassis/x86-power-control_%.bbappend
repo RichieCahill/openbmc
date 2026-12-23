@@ -12,6 +12,7 @@ EPYCD8_PANEL_FILES = " \
     file://power-config-panel.json \
 "
 SRC_URI:append:epycd8-2t = "${@d.getVar('EPYCD8_PANEL_FILES' if d.getVar('EPYCD8_PANEL') == '1' else 'EPYCD8_POWER_FILES') if d.getVar('EPYCD8_FULL') == '1' else ''}"
+SRC_URI:append:epycd8-2t = "${@' file://0002-Require-cooling-before-cycling.patch' if d.getVar('EPYCD8_HARDWARE') == '1' else ''}"
 PACKAGE_ARCH:epycd8-2t = "${MACHINE_ARCH}"
 
 do_configure:prepend:epycd8-2t() {

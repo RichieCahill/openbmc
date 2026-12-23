@@ -3,8 +3,10 @@
 `EPYCD8_FULL = "1"` selects the full Entity Manager board record. The
 panel lab uses that same record. With `EPYCD8_BOARD = "1"`, the
 [board generator](entity-manager/board_sensors.py) modifies only the
-temperature monitor and ADC entries at build time. Every profile keeps
-the simulated TMP105 for emulator checks. It never controls cooling.
+temperature monitor and ADC entries at build time. Lab profiles keep the simulated
+TMP105 for emulator checks. It never controls cooling. The hardware
+profile drops both the device-tree node and the Entity Manager entry,
+and rejects unexpected bus 7 clients in the generated record.
 
 ## Fan control
 
@@ -111,8 +113,11 @@ The card-side callback reads the selected register directly. Its sensor
 source can change with the host's configuration. Check that reading across
 a cold boot. The CPU path retains TSI fractions and rejects a zero or
 invalid sample. Jeeves reported no TR1 reading, so the fourth channel
-retains its diagnostic name and no threshold. The thresholds are alerts
-only. Keep independent cooling until these measurements are validated.
+retains its diagnostic name and no threshold. These sensor thresholds raise
+alerts. In the hardware profile the
+[thermal supervisor](../fans/README.md) also uses the CPU warning to request
+a graceful shutdown after five consecutive hot samples. Keep independent
+cooling until these measurements are validated.
 
 ### DIMM temperature routing
 
@@ -121,13 +126,13 @@ at `0x71` selects channel 3 (mask `0x08`) around each transaction. The
 child at `0x70` selects channel 0 for A–D or channel 1 for E–H. The
 groups reuse addresses `0x18`, `0x1a`, `0x1c`, `0x1e` and register `0x05`
 in order. Each factory callback disconnects the child and the parent.
-The offline test below verifies the sequence. The lab leaves both switches
-unbound. Confirm bus ownership, the fitted parts and safe coordination
+The offline test below verifies the sequence. The lab and hardware builds leave
+both switches unbound. Confirm bus ownership, the fitted parts and safe coordination
 with the host before allowing any switch writes.
 
 ## Host checks
 
-Run `bash tests/verify.sh` in this directory. This checks all three
+Run `bash tests/verify.sh` in this directory. This checks all four
 records with the pinned schema, runs the probe lexer for the two base
 profiles, validates sensor and output pairings and rejects deliberately
 unsafe policy edits. It also compiles the new temperature readers against

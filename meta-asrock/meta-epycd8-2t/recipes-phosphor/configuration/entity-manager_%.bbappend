@@ -15,7 +15,7 @@ do_install:append:epycd8-2t() {
     if [ "${EPYCD8_BOARD}" = 1 ]; then
         install -d "$confdir"
         ${PYTHON} "${UNPACKDIR}/board_sensors.py" "${UNPACKDIR}/${EPYCD8_SENSOR_CONFIG}" \
-            "$confdir/epycd8-2t-board.json"
+            "$confdir/epycd8-2t-board.json" ${@'--hardware' if d.getVar('EPYCD8_HARDWARE') == '1' else ''}
     else
         install -D -m 0644 "${UNPACKDIR}/${EPYCD8_SENSOR_CONFIG}" "$confdir/${EPYCD8_SENSOR_CONFIG}"
     fi

@@ -22,6 +22,17 @@ class BoardSensors(unittest.TestCase):
         self.board = board_sensors.board(copy.deepcopy(self.full))
         self.entries = self.board['Exposes']
 
+    def test_hardware_omits_only_simulated_client(self):
+        hw = board_sensors.board(copy.deepcopy(self.full), hardware=True)
+        self.assertEqual(hw['Name'], 'EPYCD8_2T')
+        self.assertEqual(hw['Exposes'], [e for e in self.entries if e.get('Name') != 'QEMU_TMP105'])
+        self.assertFalse(any(e.get('Bus') == 7 for e in hw['Exposes']))
+        for extra in ({'Bus': 7}, {'Type': 'LM75A'}):
+            config = copy.deepcopy(self.full)
+            config['Exposes'].append(extra)
+            with self.assertRaises(ValueError):
+                board_sensors.board(config, hardware=True)
+
     def test_full_fans_policy_and_lab_fixture_unchanged(self):
         def other_entries(config):
             return [entry for entry in config['Exposes'] if entry['Type'] not in ('ADC', 'NCT6779')]

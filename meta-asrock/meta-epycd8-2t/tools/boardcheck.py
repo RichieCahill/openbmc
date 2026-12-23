@@ -98,21 +98,24 @@ def forward_browser(listener, port):
         worker.join()
 
 
-def prepare(archive, key, work, expected):
+def prepare(archive, key, work, expected, hardware=False, eeprom='valid'):
     """Boot an exact copy of the offline-provisioned image. No test-only edits."""
     directory = work / 'private'
-    result = boardprovision.create(archive, key, directory)
+    if hardware:
+        result = boardprovision.create(archive, key, directory, hardware=True)
+    else:
+        result = boardprovision.create(archive, key, directory)
     if result['source_sha256'] != hashlib.sha256(expected).hexdigest():
         raise ValueError('Unexpected board image source')
-    source = directory / boardprovision.IMAGE
+    source = directory / (boardprovision.HARDWARE_IMAGE if hardware else boardprovision.IMAGE)
     if hashlib.sha256(source.read_bytes()).hexdigest() != result['sha256']:
         raise ValueError('Provisioned image changed before test')
     password = labidentity.load(directory / boardprovision.LOGIN, result['sha256'])
     source.rename(work / 'flash')
     (directory / boardprovision.CERT).rename(work / 'cert.pem')
-    # The EEPROM is a separate emulated device. No overlay MAC override.
-    mac = ethernet.provision(work, None, 'valid')
-    return password, mac
+    # The EEPROM is independent of the per-image fallback in the real overlay.
+    mac = ethernet.provision(work, None, eeprom)
+    return password, mac if eeprom == 'valid' else result['fallback_mac']
 
 
 def ipmi_password():
@@ -154,12 +157,14 @@ def command(port, password, *args):
     return result.stdout
 
 
-def check_repository(port, password):
+def check_repository(port, password, hardware=False):
     # Get SDR Repository Info must be the first sensor request. Two locator
     # records exist even if the dynamic provider hasn't loaded any sensors.
     info = command(port, password, 'sdr', 'info')
     count = re.search(r'^Record Count\s*:\s*(\d+)\s*$', info, re.M)
     expected = {*fullcheck.RAILS, 'QEMU_TMP105', *(f'PWM{i}' for i in range(4))}
+    if hardware:
+        expected.remove('QEMU_TMP105')
     expected.update(fan + suffix for fan in fullcheck.FANS for suffix in ('', '_2'))
     if not count or int(count[1]) < len(expected) + 2:
         raise RuntimeError('IPMI did not enumerate sensors on the first SDR query')
@@ -167,27 +172,31 @@ def check_repository(port, password):
     names = {line.split('|', 1)[0].strip() for line in records.splitlines() if '|' in line}
     if not expected <= names:
         raise RuntimeError(f'Missing IPMI sensor names: {sorted(expected - names)}')
+    if hardware:
+        if 'QEMU_TMP105' in names:
+            raise RuntimeError('Simulated TMP105 in hardware IPMI records')
+        return int(count[1])
     if not re.search(r'^QEMU_TMP105\s*\|[^|]+\|\s*ok\s*\|[^|]+\|\s*0 degrees C\s*$', records, re.M):
         raise RuntimeError('No live IPMI reading from the virtual TMP105')
     return int(count[1])
 
 
-def verify(client, work, stream, kcs, port, password, first):
+def verify(client, work, stream, kcs, port, password, first, hardware=False):
     deadline = time.monotonic() + 45
-    while time.monotonic() < deadline:
+    while not hardware and time.monotonic() < deadline:
         log = (work / 'serial.log').read_bytes()
         if b'EPYCD8_KCS3_READY' in log.rsplit(b'U-Boot 20', 1)[-1]:
             break
         time.sleep(1)
     log = (work / 'serial.log').read_bytes()
-    memory = bootmemory.verify(log)
+    memory = bootmemory.verify(log, hardware)
     memory.update(bootmemory.verify_controller(stream))
     memory.update(bootmemory.verify_uboot((work / 'flash').read_bytes()[
         :sizecheck.layout()['partitions']['u-boot']['capacity_bytes']]))
     cooling = coolingcheck.verify(work, stream)
     current = log.rsplit(b'U-Boot 20', 1)[-1]
     if (b'Initialised channel 3 at 0xca2' not in current or
-            b'EPYCD8_KCS3_READY' not in current):
+            (not hardware and b'EPYCD8_KCS3_READY' not in current)):
         raise RuntimeError('No live host IPMI daemon and KCS3 bridge for this boot')
     transaction = kcscheck.verify(stream, kcs)
     if first:
@@ -203,7 +212,7 @@ def verify(client, work, stream, kcs, port, password, first):
     info = command(port, password, 'mc', 'info')
     if not re.search(r'^IPMI Version\s*:\s*2\.0\s*$', info, re.M):
         raise RuntimeError('Missing IPMI 2.0 Get Device ID response')
-    count = check_repository(port, password)
+    count = check_repository(port, password, hardware)
     status = command(port, password, 'chassis', 'power', 'status')
     if status.strip() != 'Chassis Power is off':
         raise RuntimeError('IPMI power status differs from the emulated host')

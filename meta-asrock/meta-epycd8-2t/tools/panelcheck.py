@@ -150,31 +150,84 @@ def _post(pool, client, action):
     return pool.submit(client.request, fullpower.RESET, json.dumps({'ResetType': action}).encode())
 
 
+def _blocked(pool, client, stream, held, action='On'):
+    request = _post(pool, client, action)
+    deadline = time.monotonic() + 30
+    until = None
+    while True:
+        _idle(stream, held=held)
+        if request.done():
+            status, _ = request.result()
+            if status != 409:
+                raise RuntimeError(f'Expected a panel conflict, got HTTP {status}')
+            until = until or time.monotonic() + 2
+            if time.monotonic() >= until:
+                return status
+        elif time.monotonic() >= deadline:
+            raise RuntimeError('Guarded power request timed out')
+        time.sleep(0.02)
+
+
 def _held_button(pool, client, stream):
     # Require an explicit conflict and independently check line ownership.
     _inject(stream, 'gpioD0', False)
     try:
         _idle(stream, held=True)
-        request = _post(pool, client, 'On')
-        deadline = time.monotonic() + 30
-        until = None
-        while True:
-            _idle(stream, held=True)
-            if request.done():
-                status, _ = request.result()
-                if status != 409:
-                    raise RuntimeError(f'Expected a held-button conflict, got HTTP {status}')
-                until = until or time.monotonic() + 2
-                if time.monotonic() >= until:
-                    break
-            elif time.monotonic() >= deadline:
-                raise RuntimeError('Held-button request timed out')
-            time.sleep(0.02)
+        status = _blocked(pool, client, stream, held=True)
     finally:
         _inject(stream, 'gpioD0', True)
     _wait_state(client, 'Off', initial=True)
     _idle(stream)
     return status
+
+
+def interlock(client, work, stream):
+    """QEMU has no PWM readback. A hardware-profile start must be refused."""
+    current = (work / 'serial.log').read_bytes().rsplit(b'U-Boot 20', 1)[-1]
+    if (b'EPYCD8_THERMAL power=0 pwm=0 ready=0 cpu_mC=-1 missing_tach=0 stalled=0 faults=0x2'
+            not in current or b'EPYCD8_THERMAL power=0 pwm=0 ready=1' in current):
+        raise RuntimeError('Missing healthy supervisor reporting unavailable QEMU PWM')
+    _wait_state(client, 'Off', initial=True)
+    _idle(stream)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        status = _blocked(pool, client, stream, held=False)
+    _idle(stream)
+    _wait_state(client, 'Off', initial=True)
+    # Emulate an independent physical start without changing the BMC.
+    # Once the spin-up grace period expires, missing sensors must inhibit
+    # a cycle without taking down a running host. Check the signal pins
+    # as well as the response and then exercise graceful shutdown.
+    _inject(stream, 'gpioAB1', True)
+    _wait_state(client, 'On')
+    deadline = time.monotonic() + 45
+    while True:
+        _idle(stream)
+        current = (work / 'serial.log').read_bytes().rsplit(b'U-Boot 20', 1)[-1]
+        samples = re.findall(rb'EPYCD8_THERMAL power=1 pwm=0 ready=0 cpu_mC=-1 '
+                             rb'missing_tach=(\w+) stalled=(\w+) faults=(\w+)', current)
+        if samples:
+            missing, stalled, alarms = (int(value, 0) for value in samples[-1])
+            if missing | stalled == 15 and alarms == (6 | (8 if missing else 0) |
+                                                       (16 if stalled else 0)):
+                break
+        if time.monotonic() >= deadline:
+            raise RuntimeError('No supervisor report for missing tach and CPU feedback')
+        time.sleep(0.1)
+    if b'EPYCD8_THERMAL sustained CPU overtemperature' in current:
+        raise RuntimeError('Spurious automatic shutdown on missing telemetry')
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        cycle = _blocked(pool, client, stream, held=False, action='PowerCycle')
+        _wait_state(client, 'On', initial=True)
+        action = 'GracefulShutdown'
+        request = _post(pool, client, action)
+        duration = _pulse(stream, request, action)
+        _inject(stream, 'gpioAB1', False)
+        _accepted(request, action)
+    _wait_state(client, 'Off')
+    _idle(stream)
+    return {'cooling_interlock_http': status, 'cycle_with_missing_feedback_http': cycle,
+            'missing_sensor_shutdown': False, 'thermal_faults': hex(alarms),
+            'graceful_shutdown_seconds': duration, 'host_state': 'Off', 'pass_through': True}
 
 
 def exercise(client, work, stream):

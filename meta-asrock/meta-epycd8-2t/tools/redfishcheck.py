@@ -166,7 +166,7 @@ class Client:
         return self.request(path, body, f'multipart/form-data; boundary={boundary}')
 
 
-def wait_boot(vm, work, client, version, reboot=False):
+def wait_boot(vm, work, client, version, reboot=False, hardware=False):
     deadline = time.monotonic() + 360
     console = work / 'serial.log'
     while time.monotonic() < deadline:
@@ -176,7 +176,13 @@ def wait_boot(vm, work, client, version, reboot=False):
         for failure in (*bootcheck.FAILURES, b'Flash update failed', b'kernel BUG'):
             if failure in log:
                 raise RuntimeError(f'Guest reported {failure.decode()}')
-        if log.count(b'EPYCD8_OPENBMC_LAB') >= (2 if reboot else 1):
+        if hardware:
+            current = log.rsplit(b'U-Boot 20', 1)[-1]
+            ready = (log.count(b'U-Boot 20') >= (2 if reboot else 1) and
+                     b'EPYCD8_THERMAL supervising' in current and panelcheck.PANEL in current)
+        else:
+            ready = log.count(b'EPYCD8_OPENBMC_LAB') >= (2 if reboot else 1)
+        if ready:
             try:
                 status, manager = client.request(MANAGER)
             except ssl.SSLCertVerificationError:
@@ -275,11 +281,12 @@ def check_actions(log, actions):
 
 
 def exercise(client, work, vm, version, service, target, reject, profile_test, mac,
-             eeprom=None, static_ip=False, panel_stream=None):
+             eeprom=None, static_ip=False, panel_stream=None, hardware=False):
     new_version, archive = target
     before = (work / 'flash').read_bytes()
-    rejecting = reject or profile_test
-    if new_version == version:
+    rollback = hardware and updatecheck.release(new_version) <= updatecheck.release(version)
+    rejecting = reject or profile_test or rollback
+    if new_version == version and not hardware:
         raise ValueError('Choose a distinct target firmware version')
     if reject:
         with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as tar:
@@ -295,7 +302,7 @@ def exercise(client, work, vm, version, service, target, reject, profile_test, m
     expected = version if rejecting else new_version
     if panel_stream is not None:
         panelcheck.reseed(vm, work, panel_stream)
-    log = wait_boot(vm, work, client, expected, reboot=True)
+    log = wait_boot(vm, work, client, expected, reboot=True, hardware=hardware)
     ethernet.verify(log, eeprom, mac)
     inspect_manager(client, expected, mac, static_ip)
     after = (work / 'flash').read_bytes()
@@ -306,8 +313,10 @@ def exercise(client, work, vm, version, service, target, reject, profile_test, m
         end = sizecheck.layout()['partitions']['rwfs']['offset_bytes']
         if before[:end] != after[:end]:
             raise RuntimeError('Flash outside rwfs changed after rejection')
+        reason = ('invalid signature' if reject else 'wrong profile' if profile_test else
+                  'same release' if new_version == version else 'downgrade')
         return {'after_reboot': expected, 'unchanged_outside_rwfs': True,
-                'update': 'wrong profile rejected' if profile_test else 'invalid signature rejected'}
+                'update': reason + ' rejected'}
     if b'Flash update completed.' not in log:
         raise RuntimeError('Missing shutdown flash confirmation')
     actions = expected_actions(before, archive)
@@ -333,13 +342,19 @@ def serve(work, port, password, full=False, username='labadmin'):
 
 def run(deploy, key, update=None, reject=False, interactive=False, full=False,
         profile_test=False, save_login=None, login=None, *, eeprom=None, static_ip=False,
-        panel=False, board=False):
-    if board:
+        panel=False, board=False, hardware=False):
+    if hardware:
+        if login or save_login or static_ip or profile_test or interactive:
+            raise ValueError('The hardware test uses a disposable VM with a fresh private identity')
+        board, panel, eeprom = True, True, eeprom or 'valid'
+    elif board:
         if login or save_login or static_ip or eeprom not in (None, 'valid'):
             raise ValueError('The board profile requires fresh provisioning and a valid EEPROM')
         panel, eeprom = True, 'valid'
     full = full or panel
     profile = 'board' if board else 'panel' if panel else ('full' if full else 'network')
+    if hardware:
+        profile = 'hardware'
     version, original = read_bundle(deploy / TAR, key, profile)
     other = 'network' if full else 'full'
     target = read_bundle(update, key, other if profile_test else profile) if update else None
@@ -354,7 +369,7 @@ def run(deploy, key, update=None, reject=False, interactive=False, full=False,
                 browser = stack.enter_context(boardcheck.browser_listener())
             boardcheck.isolate()
             username = boardprovision.ADMIN
-            password, mac = boardcheck.prepare(deploy / TAR, key, work, original)
+            password, mac = boardcheck.prepare(deploy / TAR, key, work, original, hardware, eeprom)
             ipmi_password = boardcheck.ipmi_password()
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
                 datagram.bind((HOST, 0))
@@ -372,7 +387,7 @@ def run(deploy, key, update=None, reject=False, interactive=False, full=False,
                 with tarfile.open(fileobj=io.BytesIO(bundle), mode='r:') as tar:
                     rofs = work / 'signed-rofs'
                     rofs.write_bytes(tar.extractfile('image-rofs').read())
-                    fullcheck.check_units(rofs, board)
+                    fullcheck.check_units(rofs, board, hardware)
                     rofs.unlink()
         with socket.socket() as listener:
             listener.bind((HOST, 0))
@@ -403,7 +418,7 @@ def run(deploy, key, update=None, reject=False, interactive=False, full=False,
                 bootcheck.qmp(stream, 'qmp_capabilities')
                 panelcheck.inputs(stream)
                 bootcheck.qmp(stream, 'cont')
-            log = wait_boot(vm, work, client, version)
+            log = wait_boot(vm, work, client, version, hardware=hardware)
             ethernet.verify(log, eeprom, mac)
             service = inspect_manager(client, version, mac, static_ip)
             result = {'initial_version': version, 'profile': profile, 'verified_https': True,
@@ -413,23 +428,24 @@ def run(deploy, key, update=None, reject=False, interactive=False, full=False,
                 result['static_ipv4'] = ethernet_static.ADDRESS
             if eeprom:
                 result['ethernet'] = {'emulated_eeprom': eeprom, 'phy': 'RTL8211E',
-                                      'mac_source': 'EEPROM' if eeprom == 'valid' else 'lab overlay',
+                                      'mac_source': ('EEPROM' if eeprom == 'valid' else
+                                                     'provisioned fallback' if hardware else 'lab overlay'),
                                       'phy_delays_preserved': True}
             if board:
-                result['board'] = boardcheck.verify(client, work, stream, kcs, ipmi_port, ipmi_password, True)
+                result['board'] = boardcheck.verify(client, work, stream, kcs, ipmi_port, ipmi_password, True, hardware)
             if full:
-                result['full'] = fullcheck.verify(client, work, password, stream, board)
+                result['full'] = fullcheck.verify(client, work, password, stream, board, hardware)
             if target:
                 result.update(exercise(client, work, vm, version, service, target, reject,
-                                       profile_test, mac, eeprom, static_ip, stream))
+                                       profile_test, mac, eeprom, static_ip, stream, hardware))
                 result['management_mac_preserved'] = True
                 if reject or profile_test:
                     compare_partitions((work / 'flash').read_bytes(), original)
                 if board:
                     result['board_after_reboot'] = boardcheck.verify(
-                        client, work, stream, kcs, ipmi_port, ipmi_password, False)
+                        client, work, stream, kcs, ipmi_port, ipmi_password, False, hardware)
                 if full:
-                    result['full_after_reboot'] = fullcheck.verify(client, work, password, stream, board)
+                    result['full_after_reboot'] = fullcheck.verify(client, work, password, stream, board, hardware)
             if save_login:
                 labidentity.save(save_login, password, binding)
                 result['saved_lab_login'] = True
@@ -465,6 +481,8 @@ if __name__ == '__main__':
     identity.add_argument('--save-login', type=Path, help='save VM password to a new owner-only file')
     identity.add_argument('--login', type=Path, help='restore a saved VM login for this signed base')
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--hardware', action='store_true',
+                      help='boot hardware firmware in isolated QEMU and require the cooling interlock')
     mode.add_argument('--board', action='store_true',
                       help='test board provisioning, IPMI, ECC, watchdog, sensors and buttons')
     mode.add_argument('--panel', action='store_true',
@@ -480,4 +498,5 @@ if __name__ == '__main__':
         parser.error('rejection tests require --update')
     print(json.dumps(run(args.deploy, args.trusted_key, args.update, args.reject_test,
                          args.serve, args.full, args.profile_test, args.save_login, args.login,
-                         eeprom=args.eeprom, static_ip=args.static_ip, panel=args.panel, board=args.board), indent=2))
+                         eeprom=args.eeprom, static_ip=args.static_ip, panel=args.panel, board=args.board,
+                         hardware=args.hardware), indent=2))

@@ -1,0 +1,135 @@
+From: EPYCD8-2T board port <epycd8-2t@localhost>
+Subject: [PATCH] Bound LANplus login attempts per account
+
+A PAM lock check reads the user manager's state, but a RAKP failure
+does not pass through PAM authentication. Charge at most five pending
+or failed handshakes per valid IPMI account. Settle a challenge once,
+including on replacement and session expiry. Keep PAM checks and
+authentication algorithms unchanged.
+
+Upstream-Status: Inappropriate [EPYCD8 hardware login policy]
+---
+diff --git a/session.hpp b/session.hpp
+--- a/session.hpp
++++ b/session.hpp
+@@ -3,6 +3,7 @@
+ #include "auth_algo.hpp"
+ #include "crypt_algo.hpp"
+ #include "endian.hpp"
++#include "epycd8-login.hpp"
+ #include "integrity_algo.hpp"
+ #include "prng.hpp"
+ #include "socket_channel.hpp"
+@@ -326,6 +327,7 @@
+ 
+     SequenceNumbers sequenceNums; // Session Sequence Numbers
+     std::string userName{};       // User Name
++    epycd8::LoginLimit<ipmi::ipmiMaxUsers>::Attempt loginAttempt;
+ 
+     /** @brief Socket channel for communicating with the remote client.*/
+     std::shared_ptr<udpsocket::Channel> channelPtr;
+diff --git a/sessions_manager.hpp b/sessions_manager.hpp
+--- a/sessions_manager.hpp
++++ b/sessions_manager.hpp
+@@ -41,6 +41,9 @@
+   public:
+     // BMC Session ID is the key for the map
+     using SessionMap = std::map<SessionID, std::shared_ptr<Session>>;
++
++    // Shared by all sessions on the single IPMI LAN interface.
++    epycd8::LoginLimit<ipmi::ipmiMaxUsers> loginLimit;
+ 
+     Manager() = delete;
+     Manager(std::shared_ptr<boost::asio::io_context>& io, const Private&) :
+diff --git a/sessions_manager.cpp b/sessions_manager.cpp
+--- a/sessions_manager.cpp
++++ b/sessions_manager.cpp
+@@ -291,6 +291,8 @@
+                     "ID", session->getBMCSessionID(), "ERROR", e);
+             }
+             sessionHandleMap[getSessionHandle(session->getBMCSessionID())] = 0;
++            // A client can reject RAKP2 and leave without sending RAKP3.
++            loginLimit.finish(session->loginAttempt, false);
+             iter = sessionsMap.erase(iter);
+         }
+         else
+diff --git a/command/rakp12.cpp b/command/rakp12.cpp
+--- a/command/rakp12.cpp
++++ b/command/rakp12.cpp
+@@ -136,6 +136,9 @@
+         }
+     }
+ 
++    auto& loginLimit = session::Manager::get().loginLimit;
++    // A new RAKP1 on this setup session abandons any previous challenge.
++    loginLimit.finish(session->loginAttempt, false);
+     session->resetDerivedCryptoState();
+ 
+     auto rakp1Size =
+@@ -249,6 +252,15 @@
+         logInvalidLoginRedfishEvent(message);
+         return outPayload;
+     }
++    if (!loginLimit.allowed(userId))
++    {
++        response->messageTag = request->messageTag;
++        response->remoteConsoleSessionID = rcSessionID;
++        response->rmcpStatusCode =
++            static_cast<uint8_t>(RAKP_ReturnCode::UNAUTH_NAME);
++        session::Manager::get().stopSession(session->getBMCSessionID());
++        return outPayload;
++    }
+     // check user is enabled before proceeding.
+     bool userEnabled = false;
+     ipmi::ipmiUserCheckEnabled(userId, userEnabled);
+@@ -370,6 +382,15 @@
+     // permitted to validate against them. This must be the only place this flag
+     // is set - every early-return above leaves it false so RAKP Message 3
+     // cannot complete against stale/default state.
++    if (!loginLimit.reserve(session->loginAttempt, userId))
++    {
++        response->messageTag = request->messageTag;
++        response->remoteConsoleSessionID = rcSessionID;
++        response->rmcpStatusCode =
++            static_cast<uint8_t>(RAKP_ReturnCode::UNAUTH_NAME);
++        session::Manager::get().stopSession(session->getBMCSessionID());
++        return outPayload;
++    }
+     session->rakp2Committed = true;
+ 
+     response->messageTag = request->messageTag;
+diff --git a/command/rakp34.cpp b/command/rakp34.cpp
+--- a/command/rakp34.cpp
++++ b/command/rakp34.cpp
+@@ -115,6 +115,15 @@
+             "ID", lg2::hex, session->getBMCSessionID());
+         response->rmcpStatusCode =
+             static_cast<uint8_t>(RAKP_ReturnCode::INVALID_INTEGRITY_VALUE);
++        return outPayload;
++    }
++
++    auto& loginLimit = session::Manager::get().loginLimit;
++    if (!session->loginAttempt.matches(session->userID()))
++    {
++        response->rmcpStatusCode =
++            static_cast<uint8_t>(RAKP_ReturnCode::INVALID_SESSION_ID);
++        session::Manager::get().stopSession(session->getBMCSessionID());
+         return outPayload;
+     }
+ 
+@@ -174,6 +183,7 @@
+     if (output.size() == 0 ||
+         !cryptoMemcmp(authCode, std::span<const uint8_t>{output}))
+     {
++        loginLimit.finish(session->loginAttempt, false);
+         lg2::info("Mismatch in HMAC sent by remote console");
+ 
+         response->messageTag = request->messageTag;
+@@ -290,6 +300,7 @@
+     applyCryptAlgo(session->getBMCSessionID());
+ 
+     session->state(static_cast<uint8_t>(session::State::active));
++    loginLimit.finish(session->loginAttempt, true);
+     return outPayload;
+ }
+ 

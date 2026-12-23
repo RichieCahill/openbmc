@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Personalize a signed EPYCD8 board-lab image offline, without opening devices."""
+"""Personalize a signed EPYCD8 board or hardware image offline, without opening devices."""
 import argparse
 import hashlib
 import ipaddress
@@ -20,6 +20,7 @@ import updatecheck
 
 ADMIN = 'bmcadmin'
 IMAGE = 'board-lab.mtd'
+HARDWARE_IMAGE = 'EPYCD8-2T-EXPERIMENTAL.mtd'
 LOGIN = 'admin.json'
 CERT = 'cert.pem'
 
@@ -76,10 +77,26 @@ def assemble(files, overlay):
     return image
 
 
-def create(archive, key, output, hostname='127.0.0.1'):
+def install_fallback(cow):
+    """Create one stable local unicast MAC, conditional on U-Boot's decision."""
+    address = '02:' + secrets.token_bytes(5).hex(':')
+    network = cow / 'systemd/network'
+    network.mkdir(parents=True)
+    network.parent.chmod(0o755)
+    network.chmod(0o755)
+    link = network / '10-epycd8-fallback.link'
+    link.write_text('[Match]\nOriginalName=eth0\nKernelCommandLine=epycd8.mac_fallback=1\n'
+                    f'\n[Link]\nMACAddressPolicy=none\nMACAddress={address}\n')
+    link.chmod(0o644)
+    return address
+
+
+def create(archive, key, output, hostname='127.0.0.1', *, hardware=False):
     """Create a new private directory. No credentials are accepted on the CLI."""
     san = subject(hostname)
-    report = updatecheck.check(archive, key, 'board')
+    report = updatecheck.check(archive, key, 'hardware' if hardware else 'board')
+    filename = HARDWARE_IMAGE if hardware else IMAGE
+    metadata = {}
     raw = archive.read_bytes()
     if hashlib.sha256(raw).hexdigest() != report['sha256']:
         raise ValueError('Archive changed after verification')
@@ -108,6 +125,8 @@ def create(archive, key, output, hostname='127.0.0.1'):
             # PAM creates /etc/ipmi_pass when the first operator enrolls.
             (cow / 'key_file').write_bytes(secrets.token_bytes(8))
             (cow / 'key_file').chmod(0o600)
+            if hardware:
+                metadata['fallback_mac'] = install_fallback(cow)
             server = https / 'server.pem'
             cert = output / CERT
             subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec', '-nodes',
@@ -120,7 +139,7 @@ def create(archive, key, output, hostname='127.0.0.1'):
             subprocess.run(['mkfs.jffs2', '-r', 'root', '-o', 'overlay', '-l', '-e',
                             '0x10000', '-s', '0x1000', '-f', '-U'], cwd=work, check=True)
             image = assemble(files, (work / 'overlay').read_bytes())
-            candidate = work / IMAGE
+            candidate = work / filename
             with candidate.open('xb') as f:
                 os.fchmod(f.fileno(), 0o600)
                 f.write(image)
@@ -128,11 +147,11 @@ def create(archive, key, output, hostname='127.0.0.1'):
                 os.fsync(f.fileno())
             digest = hashlib.sha256(image).hexdigest()
             labidentity.save(output / LOGIN, password, digest)
-            candidate.rename(output / IMAGE)
+            candidate.rename(output / filename)
     except BaseException:
         shutil.rmtree(output)
         raise
-    return {'profile': report['profile'], 'version': report['version'], 'user': ADMIN,
+    return {**metadata, 'profile': report['profile'], 'version': report['version'], 'user': ADMIN,
             'sha256': digest, 'source_sha256': report['sha256'],
             'physical_hardware_tested': False}
 
@@ -143,8 +162,10 @@ if __name__ == '__main__':
     parser.add_argument('trusted_key', type=Path, help='independent board public key')
     parser.add_argument('output', type=Path, help='new private directory outside the checkout')
     parser.add_argument('--hostname', default='127.0.0.1', help='TLS name or IP, default QEMU loopback')
+    parser.add_argument('--hardware', action='store_true', help='require a signed hardware trial image')
     args = parser.parse_args()
     try:
-        print(json.dumps(create(args.archive, args.trusted_key, args.output, args.hostname), indent=2))
+        print(json.dumps(create(args.archive, args.trusted_key, args.output, args.hostname,
+                                hardware=args.hardware), indent=2))
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

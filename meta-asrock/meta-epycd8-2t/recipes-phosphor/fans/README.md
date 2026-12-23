@@ -1,9 +1,10 @@
-# EPYCD8 board lab cooling
+# EPYCD8 cooling
 
-Run this profile in QEMU only. The [fan mapping and duty policy](../configuration/README.md#fan-control)
+The [fan mapping and duty policy](../configuration/README.md#fan-control)
 come from the four header responses on Jeeves with AMI installed. None
 of these tests measures actual fan rotation, polarity or airflow under
-OpenBMC.
+OpenBMC. The board lab is for QEMU only. The hardware profile adds the
+supervisor below and still needs physical validation.
 
 ## Startup and handoff
 
@@ -50,18 +51,90 @@ kernel lockup, broken fan, power loss or reset. The generic watchdog
 pretimeout governor is unavailable in this build. The runtime watchdog
 continues to operate. The update path manages its own watchdog deadlines.
 
+## Hardware supervisor
+
+With `EPYCD8_HARDWARE = "1"`, [epycd8-thermal](epycd8-thermal/epycd8-thermal.c)
+checks the panel driver's debounced power-good signal before and after
+each sample. It reads [live PWM register status](../../recipes-kernel/linux/linux-aspeed/0010-EPYCD8-cooling-health.patch)
+from `epycd8_pwm_ok`, independent of the fan controller and D-Bus sensor
+cache. A value of 1 verifies controller settings only. Wiring, pin mux,
+electrical polarity and airflow still need measurement.
+
+Two consecutive clean samples allow the worker to renew the panel
+driver's four-second permission for remote starts and both phases of
+a power cycle. The worker sleeps one second between samples. An unsafe
+sample revokes permission immediately. If the worker hangs, permission
+expires and systemd's eight-second service watchdog restarts it.
+This check leaves physical buttons and remote shutdown available.
+
+* With host power off, only stable power state and full-duty register
+  status are required. Fan headers and CPU telemetry may be unpowered.
+  A successful standby check cannot predict whether a fan will spin.
+* While powered, the worker also requires the four primary tachometers
+  at or above 100 RPM and valid `EPYCD8_CPU` TSI readings below 95 °C
+  from I²C bus 1, address `0x2d`, `temp23_input`. It allows 15 seconds
+  for spin-up before raising missing sensor or low RPM alarms. It withholds
+  permission during that interval if feedback is incomplete. No secondary
+  tach or simulated temperature substitutes for a missing reading.
+* The independent shutdown policy uses the factory CPU warning of 95 °C
+  as a trial threshold. Five consecutive valid samples at or above it,
+  even during spin-up, cause a final power-good check and **one graceful
+  host shutdown request**. Samples taking over two seconds or separated
+  by more than three seconds break the sequence. Missing sensors, stalled
+  fans and failed PWM checks alone never trigger shutdown. Full duty
+  remains requested. A graceful operation depends on the host OS and
+  power service and can fail or be ignored. There is no forced power cut.
+* A trip creates `/run/epycd8-thermal/hot` before the two-second D-Bus
+  call. This latch blocks further requests and remote starts, including
+  across worker restarts, even if the original call failed. It clears
+  after ten healthy powered samples below 85 °C or a BMC reboot.
+  Investigate cooling before restarting a host after a trip. A BMC
+  reboot loses the latch and all observations.
+
+On the BMC, inspect the current status and journal with
+
+```sh
+systemctl status epycd8-thermal.service
+journalctl -u epycd8-thermal.service
+```
+
+The serial console also shows `EPYCD8_THERMAL` transitions. A negative
+value means unknown. The `missing_tach` and `stalled` masks have bits
+0–3 for the CPU, rear 1, rear 2 and front 1 candidates respectively.
+The `faults` mask combines the following values.
+
+| Bit value | Condition |
+| --- | --- |
+| 0x01 | Unknown or changing host power |
+| 0x02 | Full-duty register status missing or failed |
+| 0x04 | Invalid or missing CPU temperature |
+| 0x08 | Missing primary tach |
+| 0x10 | Primary tach below 100 RPM |
+| 0x20 | CPU at or above 95 °C |
+| 0x40 | Shutdown latch set |
+| 0x80 | Sensor read exceeded two seconds |
+| 0x100 | Panel rejected or could not receive the permission update |
+
+QEMU lacks the PWM model. The hardware image should report `pwm=0`,
+`ready=0` and at least fault `0x02` in that VM. A value of `pwm=-1`
+indicates a missing or unreadable interface and requires investigation.
+
 ## Verification
 
 From the layer directory run
 
 ```sh
 python3 -B recipes-kernel/linux/tests/test_cooling.py
+python3 -B recipes-phosphor/fans/tests/test_thermal.py
 python3 -B tools/test_coolingcheck.py
 python3 -B tools/test_cooling_watchdog.py
 ```
 
 The first test compiles both production code paths in a host register
 model and injects failed writes, read errors, mux conflicts and drift.
+The thermal test needs a C compiler and libsystemd development files.
+It exercises the supervisor against temporary sensor files and a mock
+bus, including interrupted hot readings, failed requests and latch recovery.
 The last test runs a separate AST2500 VM with no firmware image, a
 single looping ARM instruction, a half-second watchdog and no heartbeat.
 It requires a watchdog event followed by a guest reset. The full board

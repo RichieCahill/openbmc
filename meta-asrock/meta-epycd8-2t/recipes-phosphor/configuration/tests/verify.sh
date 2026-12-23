@@ -39,6 +39,8 @@ g++ -std=c++23 -pthread -DEM_SOURCE_ROOT="\"$PWD/entity-manager\"" \
 ./validate-configs --config "$full"
 python3 -B "$here/../entity-manager/board_sensors.py" "$full" board.json
 ./validate-configs --config board.json
+python3 -B "$here/../entity-manager/board_sensors.py" "$full" hardware.json --hardware
+./validate-configs --config hardware.json
 python3 -B "$here/test_board_sensors.py"
 g++ -std=c++23 -Ijson/include -I"$em" "$here/check-probe.cpp" "$em/probe_lexer.cpp" -o check-probe
 ./check-probe "$config"

@@ -1,0 +1,35 @@
+From: EPYCD8-2T bring-up <epycd8-2t@localhost>
+Subject: [PATCH] dbus-sdr: fetch a sensor provider on the first lookup
+
+During the first minute after boot the steady clock can be smaller
+than the SDR cache duration. Treat a missing timestamp as a cache miss.
+A populated cache retains its existing update interval. A failed D-Bus
+read leaves the entry eligible for another read.
+
+Upstream-Status: Pending
+---
+--- a/dbus-sdr/sensorcommands.cpp
++++ b/dbus-sdr/sensorcommands.cpp
+@@ -351,16 +351,12 @@
+         updateTimeMap;
+ 
+     auto updateFind = updateTimeMap.find(sensorConnection);
+-    auto lastUpdate = std::chrono::time_point<std::chrono::steady_clock>();
+-    if (updateFind != updateTimeMap.end())
+-    {
+-        lastUpdate = updateFind->second;
+-    }
+-
+-    auto now = std::chrono::steady_clock::now();
+-
+-    if (std::chrono::duration_cast<std::chrono::seconds>(now - lastUpdate)
+-            .count() > updatePeriod)
++    // An empty cache has no timestamp. A default-constructed steady
++    // time_point would suppress the first read for up to 60s after boot.
++    if (updateFind == updateTimeMap.end() ||
++        std::chrono::duration_cast<std::chrono::seconds>(
++            std::chrono::steady_clock::now() - updateFind->second)
++                .count() > updatePeriod)
+     {
+         bool found = false;
+ 

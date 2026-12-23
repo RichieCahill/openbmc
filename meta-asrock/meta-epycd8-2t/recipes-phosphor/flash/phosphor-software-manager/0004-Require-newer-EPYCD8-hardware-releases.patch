@@ -1,0 +1,42 @@
+From: EPYCD8-2T board port <epycd8-2t@localhost>
+Subject: [PATCH] Reject non-increasing EPYCD8 hardware updates before staging
+
+Check the authenticated MANIFEST against the running SquashFS release.
+The static initramfs keeps the lower mount at /run/initramfs/ro after
+switch_root. Avoid the writable /etc overlay and mutable D-Bus metadata
+as sources of the installed version.
+
+Upstream-Status: Inappropriate [EPYCD8 static hardware release policy]
+---
+diff --git a/bmc/activation.cpp b/bmc/activation.cpp
+--- a/bmc/activation.cpp
++++ b/bmc/activation.cpp
+@@ -1,5 +1,6 @@
+ #include "activation.hpp"
+ 
++#include "epycd8-release.hpp"
+ #include "images.hpp"
+ #include "item_updater.hpp"
+ #include "msl_verify.hpp"
+@@ -108,10 +109,21 @@
+             return softwareServer::Activation::activation(
+                 softwareServer::Activation::Activations::Failed);
+         }
++#else
++#error "EPYCD8 hardware upgrades require signature verification"
+ #endif
+ 
+         auto versionStr = parent.versions.find(versionId)->second->version();
+ 
++        if (!epycd8::allowUpdate("/run/initramfs/ro/usr/lib/os-release",
++                                 uploadDir / versionId / MANIFEST_FILE_NAME,
++                                 versionStr))
++        {
++            error("Expected a strictly newer EPYCD8 hardware release");
++            return softwareServer::Activation::activation(
++                softwareServer::Activation::Activations::Failed);
++        }
++
+         if (!minimum_ship_level::verify(versionStr))
+         {
+             return softwareServer::Activation::activation(
