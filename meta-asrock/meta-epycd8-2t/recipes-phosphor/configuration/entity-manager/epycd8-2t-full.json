@@ -1,0 +1,263 @@
+{
+    "Exposes": [
+        {
+            "Address": "0x4d",
+            "Bus": 7,
+            "Name": "QEMU_TMP105",
+            "PowerState": "Always",
+            "Type": "LM75A"
+        },
+        {
+            "Address": "0x2d",
+            "Bus": 1,
+            "Labels": [
+                "SYSTIN",
+                "AUXTIN0",
+                "AUXTIN2",
+                "TSI0_TEMP"
+            ],
+            "Name": "NCT6779_SYSTIN",
+            "Name1": "NCT6779_CPUTIN",
+            "Name10": "NCT6779_temp11",
+            "Name11": "NCT6779_temp12",
+            "Name12": "CPU_Temp",
+            "Name2": "NCT6779_AUXTIN0",
+            "Name3": "NCT6779_AUXTIN1",
+            "Name4": "MB_Temp",
+            "Name5": "NCT6779_AUXTIN3",
+            "Name6": "NCT6779_temp7",
+            "Name7": "NCT6779_temp8",
+            "Name8": "NCT6779_temp9",
+            "Name9": "NCT6779_temp10",
+            "PowerState": "Always",
+            "Type": "NCT6779"
+        },
+        {
+            "Index": 0,
+            "Name": "ADC0_Input",
+            "PowerState": "Always",
+            "ScaleFactor": 1.0,
+            "Type": "ADC"
+        },
+        {
+            "Index": 1,
+            "Name": "ADC1_Input",
+            "PowerState": "Always",
+            "ScaleFactor": 1.0,
+            "Type": "ADC"
+        },
+        {
+            "Index": 2,
+            "Name": "ADC2_Input",
+            "PowerState": "Always",
+            "ScaleFactor": 1.0,
+            "Type": "ADC"
+        },
+        {
+            "Index": 3,
+            "Name": "ADC3_Input",
+            "PowerState": "Always",
+            "ScaleFactor": 1.0,
+            "Type": "ADC"
+        },
+        {
+            "Index": 4,
+            "Name": "ADC4_Input",
+            "PowerState": "Always",
+            "ScaleFactor": 1.0,
+            "Type": "ADC"
+        },
+        {
+            "Index": 5,
+            "Name": "ADC5_Input",
+            "PowerState": "Always",
+            "ScaleFactor": 1.0,
+            "Type": "ADC"
+        },
+        {
+            "Index": 6,
+            "Name": "ADC11_Input",
+            "PowerState": "Always",
+            "ScaleFactor": 1.0,
+            "Type": "ADC"
+        },
+        {
+            "Index": 7,
+            "Name": "ADC12_Input",
+            "PowerState": "Always",
+            "ScaleFactor": 1.0,
+            "Type": "ADC"
+        },
+        {
+            "Index": 8,
+            "Name": "ADC13_Input",
+            "PowerState": "Always",
+            "ScaleFactor": 1.0,
+            "Type": "ADC"
+        },
+        {
+            "Index": 9,
+            "Name": "ADC14_Input",
+            "PowerState": "Always",
+            "ScaleFactor": 1.0,
+            "Type": "ADC"
+        },
+        {
+            "Connector": {
+                "Name": "CPU1_FAN1 Connector",
+                "Pwm": 0,
+                "PwmName": "PWM0",
+                "Tachs": [
+                    0,
+                    8
+                ]
+            },
+            "Index": 0,
+            "Name": "CPU1_FAN1",
+            "PowerState": "Always",
+            "Thresholds": [
+                {
+                    "Direction": "less than",
+                    "Name": "lower critical",
+                    "Severity": 1,
+                    "Value": 100
+                }
+            ],
+            "Type": "AspeedFan"
+        },
+        {
+            "Index": 8,
+            "Name": "CPU1_FAN1_2",
+            "PowerState": "Always",
+            "Type": "AspeedFan"
+        },
+        {
+            "Connector": {
+                "Name": "REAR_FAN1 Connector",
+                "Pwm": 1,
+                "PwmName": "PWM1",
+                "Tachs": [
+                    1,
+                    9
+                ]
+            },
+            "Index": 1,
+            "Name": "REAR_FAN1",
+            "PowerState": "Always",
+            "Thresholds": [
+                {
+                    "Direction": "less than",
+                    "Name": "lower critical",
+                    "Severity": 1,
+                    "Value": 100
+                }
+            ],
+            "Type": "AspeedFan"
+        },
+        {
+            "Index": 9,
+            "Name": "REAR_FAN1_2",
+            "PowerState": "Always",
+            "Type": "AspeedFan"
+        },
+        {
+            "Connector": {
+                "Name": "REAR_FAN2 Connector",
+                "Pwm": 2,
+                "PwmName": "PWM2",
+                "Tachs": [
+                    2,
+                    10
+                ]
+            },
+            "Index": 2,
+            "Name": "REAR_FAN2",
+            "PowerState": "Always",
+            "Thresholds": [
+                {
+                    "Direction": "less than",
+                    "Name": "lower critical",
+                    "Severity": 1,
+                    "Value": 100
+                }
+            ],
+            "Type": "AspeedFan"
+        },
+        {
+            "Index": 10,
+            "Name": "REAR_FAN2_2",
+            "PowerState": "Always",
+            "Type": "AspeedFan"
+        },
+        {
+            "Connector": {
+                "Name": "FRNT_FAN1 Connector",
+                "Pwm": 3,
+                "PwmName": "PWM3",
+                "Tachs": [
+                    3,
+                    11
+                ]
+            },
+            "Index": 3,
+            "Name": "FRNT_FAN1",
+            "PowerState": "Always",
+            "Thresholds": [
+                {
+                    "Direction": "less than",
+                    "Name": "lower critical",
+                    "Severity": 1,
+                    "Value": 100
+                }
+            ],
+            "Type": "AspeedFan"
+        },
+        {
+            "Index": 11,
+            "Name": "FRNT_FAN1_2",
+            "PowerState": "Always",
+            "Type": "AspeedFan"
+        },
+        {
+            "FailSafePercent": 100,
+            "MinThermalOutput": 100,
+            "Name": "Zone0",
+            "Type": "Pid.Zone"
+        },
+        {
+            "Class": "fan",
+            "FFGainCoefficient": 1.0,
+            "FFOffCoefficient": 0.0,
+            "ICoefficient": 0.0,
+            "ILimitMax": 0.0,
+            "ILimitMin": 0.0,
+            "Inputs": [
+                "CPU1_FAN1",
+                "REAR_FAN1",
+                "REAR_FAN2",
+                "FRNT_FAN1"
+            ],
+            "Name": "Fan Control",
+            "NegativeHysteresis": 0.0,
+            "OutLimitMax": 100.0,
+            "OutLimitMin": 100.0,
+            "Outputs": [
+                "PWM0",
+                "PWM1",
+                "PWM2",
+                "PWM3"
+            ],
+            "PCoefficient": 0.0,
+            "PositiveHysteresis": 0.0,
+            "SlewNeg": 0.0,
+            "SlewPos": 0.0,
+            "Type": "Pid",
+            "Zones": [
+                "Zone0"
+            ]
+        }
+    ],
+    "Name": "EPYCD8_2T_QEMU",
+    "Probe": "TRUE",
+    "Type": "Board"
+}

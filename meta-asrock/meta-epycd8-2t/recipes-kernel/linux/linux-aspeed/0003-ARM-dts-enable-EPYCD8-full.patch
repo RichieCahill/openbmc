@@ -1,0 +1,131 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] ARM: dts: Exercise EPYCD8 fans, sensors, power and KVM
+
+Use the four observed SmartFan responses and the shared factory sensor
+routes. Leave the I2C7 DIMM switches unbound until their models are known.
+Provide simulated power lines separately from the physical GPIO controller.
+
+Upstream-Status: Inappropriate [local emulator fixture]
+---
+diff --git a/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+--- a/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
++++ b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+@@ -15,6 +15,39 @@
+ 	memory@80000000 {
+ 		reg = <0x80000000 0x10000000>;
+ 	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		video_engine_memory: jpegbuffer {
++			compatible = "shared-dma-pool";
++			reusable;
++			alignment = <0x01000000>;
++			size = <0x02800000>;
++		};
++	};
++
++	/* Exercise host power control without taking over front-panel lines. */
++	gpio-sim {
++		compatible = "gpio-simulator";
++
++		bank0 {
++			gpio-sim,label = "epycd8-host-sim";
++			ngpios = <6>;
++			gpio-line-names = "SIM_PSU_GOOD", "SIM_POWER_OUT",
++					  "SIM_RESET_OUT", "SIM_POST_COMPLETE",
++					  "SIM_POWER_BUTTON", "SIM_RESET_BUTTON";
++		};
++	};
++
++	iio-hwmon {
++		compatible = "iio-hwmon";
++		io-channels = <&adc 0>, <&adc 1>, <&adc 2>, <&adc 3>,
++			      <&adc 4>, <&adc 5>, <&adc 11>, <&adc 12>,
++			      <&adc 13>, <&adc 14>;
++	};
+ };
+ 
+ /* OpenBMC's 32 MiB static layout on the emulated BMC flash only. */
+@@ -29,9 +62,9 @@
+ 	};
+ };
+ 
+-/* No physical button pass-through, power or reset lines are verified. */
++/* Keep unverified physical power and reset GPIOs unclaimed. */
+ &gpio {
+-	status = "disabled";
++	status = "okay";
+ };
+ 
+ &uart5 {
+@@ -57,3 +90,66 @@
+ 		reg = <0x4d>;
+ 	};
+ };
++
++&adc {
++	status = "okay";
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_adc0_default &pinctrl_adc1_default
++		     &pinctrl_adc2_default &pinctrl_adc3_default
++		     &pinctrl_adc4_default &pinctrl_adc5_default
++		     &pinctrl_adc11_default &pinctrl_adc12_default
++		     &pinctrl_adc13_default &pinctrl_adc14_default>;
++};
++
++/* The plain EPYCD8 and X550 factory profiles share this monitor. */
++&i2c1 {
++	status = "okay";
++
++	hwmon@2d {
++		compatible = "nuvoton,nct6779";
++		nuvoton,tsi-channel-mask = <1>; /* CPU at bank 4, register 0x09 */
++		reg = <0x2d>;
++	};
++};
++
++/* Optional PSU bus. No supply model has been identified. */
++&i2c2 {
++	status = "okay";
++};
++
++/* Four populated fan headers, including their secondary tach inputs. */
++&pwm_tacho {
++	status = "okay";
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_pwm0_default &pinctrl_pwm1_default
++		     &pinctrl_pwm2_default &pinctrl_pwm3_default>;
++
++	fan@0 {
++		reg = <0>;
++		aspeed,fan-tach-ch = /bits/ 8 <0 8>;
++	};
++
++	fan@1 {
++		reg = <1>;
++		aspeed,fan-tach-ch = /bits/ 8 <1 9>;
++	};
++
++	fan@2 {
++		reg = <2>;
++		aspeed,fan-tach-ch = /bits/ 8 <2 10>;
++	};
++
++	fan@3 {
++		reg = <3>;
++		aspeed,fan-tach-ch = /bits/ 8 <3 11>;
++	};
++};
++
++&video {
++	status = "okay";
++	memory-region = <&video_engine_memory>;
++};
++
++&vhub {
++	status = "okay";
++};

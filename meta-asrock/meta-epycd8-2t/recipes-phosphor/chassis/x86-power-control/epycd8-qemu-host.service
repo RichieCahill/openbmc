@@ -1,0 +1,12 @@
+[Unit]
+Description=EPYCD8 QEMU host power and POST feedback
+ConditionPathExists=/sys/firmware/devicetree/base/gpio-sim/bank0
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/epycd8-qemu-host
+StandardOutput=journal+console
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateDevices=yes

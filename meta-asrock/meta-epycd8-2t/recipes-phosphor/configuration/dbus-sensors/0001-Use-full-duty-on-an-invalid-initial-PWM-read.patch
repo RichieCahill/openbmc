@@ -1,0 +1,17 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] Use full duty on an invalid initial PWM read
+
+On the EPYCD8-2T, preserve the ASPEED driver's requested full speed
+if the initial hwmon read fails or returns zero before swampd starts.
+The factory trials have not established a lower safe duty.
+
+Upstream-Status: Inappropriate [board-specific cooling policy]
+---
+diff --git a/src/PwmSensor.cpp b/src/PwmSensor.cpp
+--- a/src/PwmSensor.cpp
++++ b/src/PwmSensor.cpp
+@@ -35,3 +35,3 @@
+ static constexpr double psuPwmMax = 100.0;
+-static constexpr double defaultPwm = 30.0;
++static constexpr double defaultPwm = 100.0;
+ static constexpr double targetIfaceMax = sysPwmMax;

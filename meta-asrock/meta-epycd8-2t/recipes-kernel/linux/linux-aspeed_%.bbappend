@@ -2,7 +2,8 @@ FILESEXTRAPATHS:prepend:epycd8-2t := "${THISDIR}/${BPN}:"
 
 SRC_URI:append:epycd8-2t = " \
     file://0001-ARM-dts-aspeed-add-epycd8-2t-qemu.patch \
-    file://epycd8-2t.cfg \
+    file://${@'epycd8-full.cfg' if d.getVar('EPYCD8_FULL') == '1' else 'epycd8-2t.cfg'} \
 "
 
 SRC_URI:append:epycd8-2t = "${@' file://0002-ARM-dts-enable-QEMU-RGMII.patch' if d.getVar('EPYCD8_NETWORK') == '1' else ''}"
+SRC_URI:append:epycd8-2t = "${@' file://0003-ARM-dts-enable-EPYCD8-full.patch' if d.getVar('EPYCD8_FULL') == '1' else ''}"

@@ -1,5 +1,6 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/${BPN}:"
-SRC_URI:append:epycd8-2t = " file://epycd8-2t-qemu.json"
+EPYCD8_SENSOR_CONFIG = "${@'epycd8-2t-full.json' if d.getVar('EPYCD8_FULL') == '1' else 'epycd8-2t-qemu.json'}"
+SRC_URI:append:epycd8-2t = " file://${EPYCD8_SENSOR_CONFIG}"
 PACKAGE_ARCH:epycd8-2t = "${MACHINE_ARCH}"
 
 # No FRU EEPROM scanning, GPIO presence daemon, or device-tree VPD parser.
@@ -7,8 +8,8 @@ PACKAGECONFIG:epycd8-2t = ""
 
 do_install:append:epycd8-2t() {
     # The build installs hundreds of unrelated chassis configurations by
-    # default. Keep only the one unconditional QEMU record, plus the schemas.
+    # default. Keep only the selected board record, plus the schemas.
     confdir="${D}${datadir}/${BPN}/configurations"
     rm -rf "$confdir"
-    install -D -m 0644 "${UNPACKDIR}/epycd8-2t-qemu.json" "$confdir/epycd8-2t-qemu.json"
+    install -D -m 0644 "${UNPACKDIR}/${EPYCD8_SENSOR_CONFIG}" "$confdir/${EPYCD8_SENSOR_CONFIG}"
 }

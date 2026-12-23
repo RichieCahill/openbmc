@@ -17,6 +17,7 @@ import tempfile
 import time
 
 import bootcheck
+import fullcheck
 import sizecheck
 import updatecheck
 
@@ -251,23 +252,30 @@ def exercise(client, work, vm, version, service, target, reject):
     return expected
 
 
-def serve(work, port, password):
+def serve(work, port, password, full=False):
     # The temporary directory is owner-only. Never print a reusable credential.
     config = work / 'curl.conf'
     config.write_text(f'user = "labadmin:{password}"\n')
     config.chmod(0o600)
+    if full:
+        print(f'Open https://{HOST}:{port}/ and sign in as labadmin.')
+        print(f'The temporary password is in {config} and the certificate is {work / "cert.pem"}.')
+        fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert((work / 'cert.pem').read_text())).hexdigest()
+        print(f'VM certificate SHA-256 {fingerprint}')
     print('Temporary VM ready. Try this in another terminal, then press Ctrl-C here to stop.')
     print(shlex.join(['curl', '--noproxy', '*', '--cacert', str(work / 'cert.pem'),
                       '--config', str(config), f'https://{HOST}:{port}{MANAGER}']), flush=True)
 
 
-def run(deploy, key, update=None, reject=False, interactive=False):
+def run(deploy, key, update=None, reject=False, interactive=False, full=False):
     version, original = read_bundle(deploy / TAR, key)
     target = read_bundle(update, key) if update else None
     with tempfile.TemporaryDirectory(prefix='epycd8-redfish-') as folder:
         work = Path(folder)
         password = provision(deploy, work)
         compare_partitions((work / 'flash').read_bytes(), original)
+        if full:
+            fullcheck.check_units(deploy / 'image-rofs')
         with socket.socket() as listener:
             listener.bind((HOST, 0))
             port = listener.getsockname()[1]
@@ -278,13 +286,17 @@ def run(deploy, key, update=None, reject=False, interactive=False):
             service = inspect_manager(client, version)
             result = {'initial_version': version, 'verified_https': True,
                       'anonymous_status': 401, 'dhcp': True, 'physical_hardware_tested': False}
+            if full:
+                result['full'] = fullcheck.verify(client, work, password)
             if target:
                 result['after_reboot'] = exercise(client, work, vm, version, service, target, reject)
                 if reject:
                     compare_partitions((work / 'flash').read_bytes(), original)
                 result['update'] = 'invalid signature rejected' if reject else 'signed update applied'
+                if full:
+                    result['full_after_reboot'] = fullcheck.verify(client, work, password)
             if interactive:
-                serve(work, port, password)
+                serve(work, port, password, full)
                 try:
                     vm.wait()
                 except KeyboardInterrupt:
@@ -306,9 +318,11 @@ if __name__ == '__main__':
     parser.add_argument('trusted_key', type=Path, help='independently obtained RSA public key')
     parser.add_argument('--update', type=Path, help='signed .static.mtd.tar for a different version')
     parser.add_argument('--reject-test', action='store_true', help='damage a signature in the VM test')
+    parser.add_argument('--full', action='store_true',
+                        help='check dashboard, KVM, sensors and simulated host power on the full VM')
     parser.add_argument('--serve', action='store_true', help='keep the loopback VM running until Ctrl-C')
     args = parser.parse_args()
     if args.reject_test and not args.update:
         parser.error('--reject-test requires --update')
-    print(json.dumps(run(args.deploy, args.trusted_key, args.update, args.reject_test, args.serve),
+    print(json.dumps(run(args.deploy, args.trusted_key, args.update, args.reject_test, args.serve, args.full),
                      indent=2))

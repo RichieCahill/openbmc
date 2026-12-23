@@ -1,11 +1,12 @@
-# Reserve space for Redfish, KVM, sensor, fan and power packages. Keep
-# management software in the image budget even while its outputs are masked.
+# Use x86-power-control from obmc-host-state-mgmt for both host and chassis.
+# Select fan control and the signed static updater directly below.
 IMAGE_FEATURES:remove:epycd8-2t = " \
     obmc-chassis-mgmt obmc-chassis-state-mgmt obmc-console obmc-debug-collector \
     obmc-devtools obmc-dmtf-pmci obmc-dmtf-spdm obmc-fan-control obmc-fan-mgmt \
     obmc-flash-mgmt obmc-health-monitor obmc-host-ctl obmc-host-ipmi obmc-leds \
     obmc-net-ipmi obmc-remote-logging-mgmt obmc-software obmc-system-mgmt \
-    obmc-telemetry obmc-tpm obmc-user-mgmt-ldap obmc-webui ssh-server-dropbear \
+    obmc-telemetry obmc-tpm obmc-user-mgmt-ldap ssh-server-dropbear \
+    ${@'obmc-webui' if d.getVar('EPYCD8_FULL') != '1' else ''} \
 "
 # Select the PID controller directly to avoid pulling in a second fan stack.
 IMAGE_INSTALL:append:epycd8-2t = " phosphor-pid-control epycd8-lab"
@@ -21,6 +22,9 @@ EPYCD8_USERS = "usermod -p '!' root; useradd -M -s /sbin/nologin -G priv-admin,r
 EXTRA_USERS_PARAMS:append:epycd8-2t = "${@' ' + d.getVar('EPYCD8_USERS') if d.getVar('EPYCD8_NETWORK') == '1' else ''}"
 
 python __anonymous() {
+    if (d.getVar('MACHINE') == 'epycd8-2t' and d.getVar('EPYCD8_FULL') == '1'
+            and d.getVar('EPYCD8_NETWORK') != '1'):
+        bb.fatal('EPYCD8_FULL requires EPYCD8_NETWORK for login and updates')
     if d.getVar('MACHINE') == 'epycd8-2t' and d.getVar('EPYCD8_NETWORK') == '1':
         key = d.getVar('SIGNING_KEY') or ''
         if (d.getVar('INSECURE_KEY') == 'True' or d.getVar('SIGNING_PUBLIC_KEY')
@@ -31,7 +35,7 @@ python __anonymous() {
 
 # Run after package installation. A mask installed by a package can cause
 # another package's systemctl enable to fail, depending on install order.
-ROOTFS_POSTPROCESS_COMMAND:append:epycd8-2t = " epycd8_mask_backends"
+ROOTFS_POSTPROCESS_COMMAND:append:epycd8-2t = "${@' epycd8_mask_backends' if d.getVar('EPYCD8_FULL') != '1' else ''}"
 
 epycd8_mask_backends() {
     units="${IMAGE_ROOTFS}${sysconfdir}/systemd/system"

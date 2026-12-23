@@ -4,6 +4,7 @@
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 config="$here/../entity-manager/epycd8-2t-qemu.json"
+full="$here/../entity-manager/epycd8-2t-full.json"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
@@ -35,9 +36,25 @@ g++ -std=c++23 -pthread -DEM_SOURCE_ROOT="\"$PWD/entity-manager\"" \
     -Ivalijson/include -Ijson/include "$em"/{config_validation,validate_configs}.cpp \
     -o validate-configs
 ./validate-configs --config "$config"
+./validate-configs --config "$full"
 g++ -std=c++23 -Ijson/include -I"$em" "$here/check-probe.cpp" "$em/probe_lexer.cpp" -o check-probe
 ./check-probe "$config"
+./check-probe "$full" --full
 grep -Fq '{"LM75A", I2CDeviceType{"lm75a", true}}' dbus-sensors/src/hwmon-temp/HwmonTempMain.cpp
+grep -Fq '{"NCT6779", I2CDeviceType{"nct6779", true}}' dbus-sensors/src/hwmon-temp/HwmonTempMain.cpp
+patch -d dbus-sensors -p1 --fuzz=0 < "$here/../dbus-sensors/0001-Use-full-duty-on-an-invalid-initial-PWM-read.patch"
+patch -d dbus-sensors -p1 --fuzz=0 < "$here/../dbus-sensors/0002-Respect-DT-ownership-before-hwmon-probes.patch"
+grep -Fq 'static constexpr double defaultPwm = 100.0;' dbus-sensors/src/PwmSensor.cpp
+
+# These edits are valid JSON and schema-compatible, but would lower the
+# configured failure duty or drive a different output from its tach input.
+for change in 's/"FailSafePercent": 100/"FailSafePercent": 30/' 's/"Pwm": 2/"Pwm": 1/'; do
+    sed "$change" "$full" > unsafe.json
+    if ./check-probe unsafe.json --full; then
+        echo "Accepted unsafe cooling configuration for $change" >&2
+        exit 1
+    fi
+done
 
 # The lexer should distinguish a valid but inactive record, and the schema
 # must reject an unknown sensor type, an integer address and a boolean probe.
@@ -53,4 +70,4 @@ for change in 's/"LM75A"/"TMP105"/' 's/"0x4d"/77/' 's/"TRUE"/true/'; do
         exit 1
     fi
 done
-echo 'Passed Entity Manager schema, probe, hwmon type and negative checks'
+echo 'Passed Entity Manager schemas, probes, sensor mapping and cooling policy checks'

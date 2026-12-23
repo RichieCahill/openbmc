@@ -1,0 +1,24 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] Check DT ownership even if hwmon has not probed
+
+An I2C client with of_node is already owned by the kernel. Its hwmon
+directory is absent on probe failure or while a driver is probing.
+Do not try to instantiate it again through new_device on each rescan.
+
+Upstream-Status: Pending
+---
+diff --git a/src/DeviceMgmt.cpp b/src/DeviceMgmt.cpp
+--- a/src/DeviceMgmt.cpp
++++ b/src/DeviceMgmt.cpp
+@@ -83,11 +83,6 @@
+ 
+ bool I2CDeviceParams::deviceStatic() const
+ {
+-    if (!devicePresent())
+-    {
+-        return false;
+-    }
+-
+     std::filesystem::path ofNode =
+         i2cBusPath(bus) / deviceDirName(bus, address) / "of_node";
+ 

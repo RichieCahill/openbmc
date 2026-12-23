@@ -6,9 +6,11 @@ This experimental machine models an AST2500 with 256 MiB of RAM and
 The EVB bootloader, memory initialization and peripheral routing have
 not been validated on an EPYCD8-2T. No ASRock firmware file is required.
 
-The default build is offline. The [network lab](#network-lab) adds an
-emulated Ethernet interface, authenticated Redfish over HTTPS and signed
-updates of the BMC itself. Both builds keep host controls disabled.
+Use the [full lab](#full-lab) to exercise boot, Ethernet, browser and
+Redfish login, cooling requests, temperature monitoring, host power,
+KVM and signed BMC updates together. The original offline and
+[network](#network-lab) builds remain available for regression tests.
+The default build is offline.
 
 ## Build and test
 
@@ -49,7 +51,7 @@ copy on exit and never opens the deployed image for writing. These
 simulated restarts do not exercise the motherboard's host power lines.
 
 Run the following checks without a completed image. The sensor test uses
-Bash, curl, tar, sha256sum and a C++23 compiler. It fetches four source
+Bash, curl, tar, patch, sha256sum and a C++23 compiler. It fetches four source
 archives pinned by revision and checksum. The Python tests include a
 paused QEMU instance with an empty virtual flash.
 
@@ -62,6 +64,65 @@ bash "$layer/recipes-phosphor/configuration/tests/verify.sh"
 To check a compiled device tree separately, run
 `bash "$layer/recipes-kernel/linux/check-dtb.sh" "$dtb" "$kernel_config"`
 with `fdtget` installed. The kernel configuration argument is optional.
+
+## Full lab
+
+Build a [pair of signed versions](#build-a-pair-of-signed-versions)
+in a fresh directory using the instructions below. In the generated
+configuration replace `EPYCD8_NETWORK = "1"` with `EPYCD8_FULL = "1"`.
+This enables networking and selects the browser dashboard. The standard
+webui-vue recipe needs network access to install npm dependencies.
+Use a separate signing key for this profile. Both profiles have the
+same machine identifier, so sharing keys could allow an update to
+replace the full image with a limited one.
+
+Use the same `first`, `key` and `update` paths as in
+[the network test](#try-the-api-and-test-an-upgrade). Run the following
+from the build shell after defining those variables.
+
+```bash
+bash "$layer/recipes-kernel/linux/check-dtb.sh" --full "$first/aspeed-bmc-asrock-epycd8-2t.dtb"
+python3 -B "$layer/tools/bootcheck.py" --power-cycle "$first"
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --update "$update"
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --update "$update" --reject-test
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --serve
+```
+
+The last command prints a loopback HTTPS address, the certificate
+fingerprint and the path to a private curl configuration. Use the
+password after `labadmin:` inside the quoted string to log in as
+`labadmin`. Verify the certificate fingerprint before entering it.
+Ctrl-C ends the VM and deletes its credentials. A bare image has no
+shared login. A physical installation needs separate provisioning.
+
+### What the full checks cover
+
+- U-Boot verifies the FIT hashes. Linux boots from the 32 MiB flash.
+  The Ethernet check requires DHCP and an authenticated connection.
+  The first MAC uses the evaluation board's RGMII path. Real PHY routing
+  and the board-specific MAC address still need verification.
+- The login test fetches the dashboard and its JavaScript bundle,
+  creates a session, opens the KVM WebSocket, reads the VNC greeting
+  and closes the session. Video capture and USB HID are configured.
+  There is no host display or USB host in this test.
+- The [sensor configuration](recipes-phosphor/configuration/README.md)
+  maps four fans. Redfish must expose four 100% requests, eight tach
+  entries, ten ADC inputs and the virtual TMP105. QEMU provides no fan
+  rotation or NCT6779D. The CPU and board temperature inputs are
+  candidates. The DIMM muxes still need identification. The temperature
+  cycle exercises the TMP105 only.
+- The host power test operates x86-power-control via Redfish. It waits
+  for the simulated host to report ready and checks power-on, reset,
+  POST and power-off with both serial feedback and Redfish state.
+  The six `SIM_*` lines belong to Linux gpio-sim. They cannot switch
+  a motherboard. Check the fixture separately with
+  `python3 -B "$layer/recipes-phosphor/chassis/tests/test_feedback.py" -v`
+  on a host with a C compiler and libsystemd development files.
+- Before boot the harness checks the SquashFS for service enable links
+  and rejects masks for fan control, power, KVM, the web service or
+  sensor daemons. Both update tests repeat the runtime checks after reboot.
+  SSH, remote IPMI, host KCS and a physical recovery procedure remain
+  outside these tests. There is no automatic rollback.
 
 ## Offline profile
 
