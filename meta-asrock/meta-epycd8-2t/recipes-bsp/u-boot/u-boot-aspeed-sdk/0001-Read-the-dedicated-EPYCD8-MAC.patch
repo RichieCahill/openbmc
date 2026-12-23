@@ -1,0 +1,49 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] aspeed: read the dedicated EPYCD8 MAC before network init
+
+Match the bus, two-byte offset and first MAC slot used by AMI 02.20.00.
+An explicit environment address wins. A missing or invalid EEPROM must
+not prevent boot. Do not save the environment or program the EEPROM.
+
+Upstream-Status: Inappropriate [EPYCD8-only EVB build]
+---
+--- a/configs/evb-ast2500_defconfig
++++ b/configs/evb-ast2500_defconfig
+@@ -40,6 +40,7 @@
+ CONFIG_USE_ENV_SPI_MAX_HZ=y
+ CONFIG_ENV_SPI_MAX_HZ=100000000
+ CONFIG_NET_RANDOM_ETHADDR=y
++CONFIG_BOARD_LATE_INIT=y
+ CONFIG_REGMAP=y
+ CONFIG_CLK=y
+ CONFIG_DM_GPIO=y
+--- a/board/aspeed/evb_ast2500/evb_ast2500.c
++++ b/board/aspeed/evb_ast2500/evb_ast2500.c
+@@ -3,3 +3,27 @@
+  * Copyright (c) 2016 Google, Inc
+  */
+ #include <common.h>
++#include <environment.h>
++#include <i2c.h>
++#include <net.h>
++
++int board_late_init(void)
++{
++	struct udevice *chip;
++	u8 mac[ARP_HLEN];
++
++	if (eth_env_get_enetaddr("ethaddr", mac)) {
++		puts("EPYCD8_ETH0 environment\n");
++		return 0;
++	}
++
++	/* The second slot at 0x3f88 belongs to the shared LAN. */
++	if (i2c_get_chip_for_busnum(7, 0x51, 2, &chip) ||
++	    dm_i2c_read(chip, 0x3f80, mac, sizeof(mac)) ||
++	    !is_valid_ethaddr(mac) || eth_env_set_enetaddr("ethaddr", mac))
++		puts("EPYCD8_ETH0 fallback\n");
++	else
++		puts("EPYCD8_ETH0 eeprom\n");
++
++	return 0;
++}

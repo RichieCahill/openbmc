@@ -1,0 +1,39 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] net: preserve EPYCD8 RTL8211E timing during MDIO discovery
+
+The AST2500 clock taps match the stock firmware. Leave the PHY's own
+delay selection intact instead of unconditionally forcing both off.
+Retain address scanning on the embedded MDIO bus. Explicit rgmii-id,
+rgmii-txid and rgmii-rxid modes still select the normal driver policy.
+
+Upstream-Status: Inappropriate [local board timing experiment]
+---
+--- a/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
++++ b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+@@ -44,6 +44,8 @@
+ 
+ &mac0 {
+ 	status = "okay";
++	phy-mode = "rgmii";
++	asrock,preserve-rtl8211e-delays;
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&pinctrl_rgmii1_default &pinctrl_mdio1_default>;
+ };
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -996,7 +996,15 @@
+ 
+ static int rtl8211e_config_init(struct phy_device *phydev)
+ {
++	struct device *mac = phydev->mdio.bus->parent;
+ 	u16 val;
++
++	/* On this AST2500 the integrated MDIO bus is a child of the MAC. */
++	if (phydev->interface == PHY_INTERFACE_MODE_RGMII && mac &&
++	    of_property_read_bool(mac->of_node, "asrock,preserve-rtl8211e-delays")) {
++		phydev_info(phydev, "EPYCD8: preserving RTL8211E strap delays\n");
++		return 0;
++	}
+ 
+ 	/* enable TX/RX delay for rgmii-* modes, and disable them for rgmii. */
+ 	switch (phydev->interface) {

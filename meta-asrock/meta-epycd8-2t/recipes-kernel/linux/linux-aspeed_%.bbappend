@@ -7,3 +7,4 @@ SRC_URI:append:epycd8-2t = " \
 
 SRC_URI:append:epycd8-2t = "${@' file://0002-ARM-dts-enable-QEMU-RGMII.patch' if d.getVar('EPYCD8_NETWORK') == '1' else ''}"
 SRC_URI:append:epycd8-2t = "${@' file://0003-ARM-dts-enable-EPYCD8-full.patch' if d.getVar('EPYCD8_FULL') == '1' else ''}"
+SRC_URI:append:epycd8-2t = "${@' file://0004-Preserve-EPYCD8-PHY-timing.patch' if d.getVar('EPYCD8_NETWORK') == '1' else ''}"

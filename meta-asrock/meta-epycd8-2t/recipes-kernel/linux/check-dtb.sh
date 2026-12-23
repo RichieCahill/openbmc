@@ -51,15 +51,23 @@ rwfs 1c00000 400000
 PARTITIONS
 
 mac0=/ahb/ethernet@1e660000
+# SD2 shares D0..D3 with the power and reset button pairs.
+expect s /ahb/apb/sd-controller@1e740000/sdhci@200 status disabled
 if (( network )); then
     expect s "$mac0" status okay
+    expect s "$mac0" phy-mode rgmii
+    fdtget -p "$dtb" "$mac0" | grep -Fxq asrock,preserve-rtl8211e-delays || {
+        echo 'Missing RTL8211E strap timing policy' >&2
+        exit 1
+    }
     expect s "$mac0" pinctrl-names default
     pins=/ahb/apb/syscon@1e6e2000/pinctrl
     rgmii=$(fdtget -t x "$dtb" "$pins/rgmii1_default" phandle)
     mdio=$(fdtget -t x "$dtb" "$pins/mdio1_default" phandle)
     expect x "$mac0" pinctrl-0 "$rgmii $mdio"
-    if fdtget -p "$dtb" "$mac0" | grep -qx use-ncsi; then
-        echo 'First MAC unexpectedly selects NC-SI instead of the dedicated PHY' >&2
+    if fdtget -p "$dtb" "$mac0" | grep -Exq 'use-ncsi|phy-handle|fixed-link|phy|phy-device' ||
+        fdtget -l "$dtb" "$mac0" | grep -Eq '^(mdio|fixed-link)(@.*)?$'; then
+        echo 'Expected dedicated Ethernet with automatic MDIO discovery' >&2
         exit 1
     fi
 else

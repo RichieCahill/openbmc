@@ -18,6 +18,8 @@ import tempfile
 import time
 
 import bootcheck
+import ethernet
+import ethernet_static
 import fullcheck
 import labidentity
 import sizecheck
@@ -30,7 +32,7 @@ UPDATE = '/redfish/v1/UpdateService'
 TAR = 'obmc-phosphor-image-epycd8-2t.static.mtd.tar'
 
 
-def provision(deploy, work, password):
+def provision(deploy, work, password, eeprom=None, static_ip=False):
     """Keep credentials out of the read-only image, command line and log."""
     report = bootcheck.check_deploy(deploy)
     if report['partitions']['rwfs']['size_bytes']:
@@ -60,16 +62,9 @@ def provision(deploy, work, password):
         raise ValueError('Expected a network lab image with locked accounts')
     (cow / 'shadow').write_bytes(b'\n'.join(lines) + b'\n')
     (cow / 'shadow').chmod(0o600)
-    # The EVB U-Boot picks a new MAC on every reset. Give this private
-    # VM a local unicast address before DHCP, independent of the password.
-    mac = (b'\x02' + secrets.token_bytes(5)).hex(':')
-    network = cow / 'systemd/network'
-    network.mkdir(parents=True)
-    network.parent.chmod(0o755)
-    network.chmod(0o755)
-    link = network / '10-epycd8-lab.link'
-    link.write_text(f'[Match]\nOriginalName=eth0\n\n[Link]\nMACAddress={mac}\n')
-    link.chmod(0o644)
+    mac = ethernet.provision(work, cow, eeprom)
+    if static_ip:
+        ethernet_static.configure(cow)
     cert = work / 'cert.pem'
     server = https / 'server.pem'
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec',
@@ -102,6 +97,7 @@ def start(work, port):
         'qemu-system-arm', '-M', 'ast2500-evb,fmc-model=mx25l25635e',
         '-m', '256M', '-accel', 'tcg', '-display', 'none', '-no-user-config',
         '-monitor', 'none', '-serial', 'file:serial.log',
+        *ethernet.qemu_args(work),
         '-nic', f'user,restrict=on,ipv6=off,hostfwd=tcp:{HOST}:{port}-:443',
         '-drive', 'file=flash,format=raw,if=mtd'], cwd=work)
 
@@ -179,13 +175,15 @@ def wait_boot(vm, work, client, version, reboot=False):
     raise TimeoutError(f'No authenticated Redfish response from {version}')
 
 
-def inspect_manager(client, version, mac):
+def inspect_manager(client, version, mac, static_ip=False):
     if client.request(UPDATE, auth=False)[0] != 401:
         raise RuntimeError('Expected HTTP 401 for an anonymous management request')
     nic = client.get(MANAGER + '/EthernetInterfaces/eth0')
     if nic.get('MACAddress', '').lower() != mac:
         raise RuntimeError('Unexpected management MAC address')
-    if nic.get('LinkStatus') != 'LinkUp' or not any(
+    if static_ip:
+        ethernet_static.check(nic)
+    elif nic.get('LinkStatus') != 'LinkUp' or not any(
             addr.get('AddressOrigin') == 'DHCP' and addr.get('Address')
             for addr in nic['IPv4Addresses']):
         raise RuntimeError('Missing Ethernet link or DHCP lease')
@@ -251,7 +249,8 @@ def check_actions(log, actions):
         raise RuntimeError('Shutdown partition actions do not match the signed payloads')
 
 
-def exercise(client, work, vm, version, service, target, reject, profile_test, mac):
+def exercise(client, work, vm, version, service, target, reject, profile_test, mac,
+             eeprom=None, static_ip=False):
     new_version, archive = target
     before = (work / 'flash').read_bytes()
     rejecting = reject or profile_test
@@ -270,7 +269,8 @@ def exercise(client, work, vm, version, service, target, reject, profile_test, m
         raise RuntimeError(f'BMC restart returned HTTP {status}')
     expected = version if rejecting else new_version
     log = wait_boot(vm, work, client, expected, reboot=True)
-    inspect_manager(client, expected, mac)
+    ethernet.verify(log, eeprom, mac)
+    inspect_manager(client, expected, mac, static_ip)
     after = (work / 'flash').read_bytes()
     if rejecting:
         if any(marker in log for marker in (b'Pinging watchdog with args', b'Flash update completed.',
@@ -305,7 +305,7 @@ def serve(work, port, password, full=False):
 
 
 def run(deploy, key, update=None, reject=False, interactive=False, full=False,
-        profile_test=False, save_login=None, login=None):
+        profile_test=False, save_login=None, login=None, *, eeprom=None, static_ip=False):
     profile = 'full' if full else 'network'
     version, original = read_bundle(deploy / TAR, key, profile)
     other = 'network' if full else 'full'
@@ -314,7 +314,7 @@ def run(deploy, key, update=None, reject=False, interactive=False, full=False,
     password = labidentity.load(login, binding) if login else secrets.token_urlsafe(18)
     with tempfile.TemporaryDirectory(prefix='epycd8-redfish-') as folder:
         work = Path(folder)
-        mac = provision(deploy, work, password)
+        mac = provision(deploy, work, password, eeprom, static_ip)
         compare_partitions((work / 'flash').read_bytes(), original)
         if full:
             fullcheck.check_units(deploy / 'image-rofs')
@@ -329,15 +329,23 @@ def run(deploy, key, update=None, reject=False, interactive=False, full=False,
         client = Client(work, port, password)
         vm = start(work, port)
         try:
-            wait_boot(vm, work, client, version)
-            service = inspect_manager(client, version, mac)
+            log = wait_boot(vm, work, client, version)
+            ethernet.verify(log, eeprom, mac)
+            service = inspect_manager(client, version, mac, static_ip)
             result = {'initial_version': version, 'profile': profile, 'verified_https': True,
                       'restored_lab_login': bool(login),
-                      'anonymous_status': 401, 'dhcp': True, 'physical_hardware_tested': False}
+                      'anonymous_status': 401, 'dhcp': not static_ip, 'physical_hardware_tested': False}
+            if static_ip:
+                result['static_ipv4'] = ethernet_static.ADDRESS
+            if eeprom:
+                result['ethernet'] = {'emulated_eeprom': eeprom, 'phy': 'RTL8211E',
+                                      'mac_source': 'EEPROM' if eeprom == 'valid' else 'lab overlay',
+                                      'phy_delays_preserved': True}
             if full:
                 result['full'] = fullcheck.verify(client, work, password)
             if target:
-                result.update(exercise(client, work, vm, version, service, target, reject, profile_test, mac))
+                result.update(exercise(client, work, vm, version, service, target, reject,
+                                       profile_test, mac, eeprom, static_ip))
                 result['management_mac_preserved'] = True
                 if reject or profile_test:
                     compare_partitions((work / 'flash').read_bytes(), original)
@@ -378,8 +386,12 @@ if __name__ == '__main__':
     parser.add_argument('--full', action='store_true',
                         help='check dashboard, KVM, sensors and simulated host power on the full VM')
     parser.add_argument('--serve', action='store_true', help='keep the loopback VM running until Ctrl-C')
+    parser.add_argument('--eeprom', choices=ethernet.CASES, help='test the dedicated MAC and PHY at boot')
+    parser.add_argument('--static-ip', action='store_true',
+                        help='test the isolated guest at 10.0.2.15/24 without DHCPv4')
     args = parser.parse_args()
     if (args.reject_test or args.profile_test) and not args.update:
         parser.error('rejection tests require --update')
     print(json.dumps(run(args.deploy, args.trusted_key, args.update, args.reject_test,
-                         args.serve, args.full, args.profile_test, args.save_login, args.login), indent=2))
+                         args.serve, args.full, args.profile_test, args.save_login, args.login,
+                         eeprom=args.eeprom, static_ip=args.static_ip), indent=2))

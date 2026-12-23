@@ -1,0 +1,26 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] aspeed: leave the EPYCD8 front panel pads unclaimed
+
+The EVB's second SD slot muxes D0 through D7 to SD2 before Linux
+starts. On EPYCD8 these pads include both front panel button paths.
+Keep the inherited slot1 default and avoid selecting its pin group.
+Do not drive GPIOs or change the existing pass-through selections.
+
+Upstream-Status: Inappropriate [EPYCD8-only EVB build]
+---
+--- a/arch/arm/dts/ast2500-evb.dts
++++ b/arch/arm/dts/ast2500-evb.dts
+@@ -106,13 +106,6 @@
+ 	pinctrl-0 = <&pinctrl_sd1_default>;
+ };
+ 
+-&sdhci_slot1 {
+-	status = "okay";
+-	bus-width = <4>;
+-	pinctrl-names = "default";
+-	pinctrl-0 = <&pinctrl_sd2_default>;
+-};
+-
+ &i2c3 {
+         status = "okay";
+ 

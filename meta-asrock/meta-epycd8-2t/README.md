@@ -88,7 +88,9 @@ from the build shell after defining those variables.
 bash "$layer/recipes-kernel/linux/check-dtb.sh" --full "$first/aspeed-bmc-asrock-epycd8-2t.dtb"
 python3 -B "$layer/tools/updatecheck.py" "$update" "$key" --profile full
 python3 -B "$layer/tools/bootcheck.py" --power-cycle "$first"
-python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --update "$update"
+python3 -B "$layer/tools/pincheck.py" "$first"
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --eeprom valid --update "$update"
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --eeprom valid --static-ip --update "$update"
 python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --update "$update" --reject-test
 python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --serve
 ```
@@ -118,14 +120,72 @@ Keep it private. Every new VM has a fresh TLS certificate and a randomly
 generated local unicast MAC address. A restart inside that VM must preserve
 both. This procedure cannot restore a physical BMC account or its settings.
 
+### Dedicated Ethernet
+
+The [EPYCD8 family manual, p. 3](https://download.asrock.com/Manual/EPYCD8.pdf#page=9)
+lists a dedicated RTL8211E on both EPYCD8 and EPYCD8-2T. The shared
+LAN1 NC-SI path is separate. The lab binds only the dedicated path.
+The factory firmware selects `eth1` for NC-SI and initializes the MACs
+in controller order. Routing the first MAC at `0x1e660000` to the
+dedicated port is a working assumption pending board measurements.
+
+In the ASRock 02.20.00 image, U-Boot selects I²C bus 7 at file offset
+`0x2699c`. The controller table at `0x26d38` and read at `0x3c20`
+place six-byte addresses in two slots at slave `0x51`, with two-byte
+offsets `0x3f80` and `0x3f88`. The lab bootloader honors an explicit
+valid `ethaddr`, otherwise reads only the first slot. It never saves
+the environment or writes the EEPROM. A missing or invalid address
+leaves the standard random fallback available.
+
+The Linux driver discovers the PHY across the integrated MDIO bus.
+The ASPEED bootloader uses the same clock delay taps as the vendor
+initialization. On this MAC only, the RTL8211E driver leaves the
+PHY delay selection intact. This is a candidate timing configuration.
+Only hardware tests at different link speeds can establish signal quality.
+
+Use `--eeprom valid` to attach a synthetic 16 KiB EEPROM to the VM.
+The test places unrelated addresses at zero and the second slot,
+omits the Linux MAC override, then checks U-Boot, the kernel, Redfish
+and the RTL8211E driver on every boot. For each of `absent`, `erased`,
+`zero` and `multicast`, it requires the bootloader fallback and seeds
+a private Linux MAC to keep the VM reachable. Omitting `--eeprom`
+retains the original overlay-only harness for older lab builds.
+
+```bash
+for scenario in absent erased zero multicast; do
+    python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --eeprom "$scenario" || break
+done
+```
+
+DHCP is the default. With `--static-ip` the private guest uses
+`10.0.2.15/24` on QEMU's isolated network. The harness requires
+Redfish to report DHCPv4 off and a static address at the expected mask.
+This is a separate test configuration. It makes no changes to the
+workstation, a physical BMC or the distributed root filesystem.
+
+### Front-panel pin ownership
+
+Factory callbacks use D1 for the power request, D3 for reset and AB1 for
+power-good. D0 and D2 appear to be the corresponding panel inputs. The
+factory toggles pass-through and temporarily drives a request low before
+releasing it. AB3 also occurs in an SMI path. Avoid treating it as a
+dedicated power-off pin.
+
+The EVB bootloader normally selects SD2 on these same D pads. The board
+build omits that EVB slot assignment. `pincheck.py` samples the virtual
+SCU and GPIO direction at reset, U-Boot, kernel handoff and OpenBMC.
+It rejects SD2 selection, output ownership of D0–D3 and changes to the
+pass-through bits. The EVB starts with pass-through clear. This check
+cannot prove panel operation, exclude transients or validate output
+polarity. Physical drive and pass-through handoff remain unimplemented.
+
 ### What the full checks cover
 
 - U-Boot verifies the FIT hashes. Linux boots from the 32 MiB flash.
-  The Ethernet check requires DHCP and an authenticated connection.
-  Linux applies the private overlay's `eth0` address before DHCP. The
-  first MAC uses the evaluation board's RGMII path. The kernel config
-  check requires the FTGMAC100 and Realtek PHY drivers. Real PHY routing
-  and the board-specific MAC address still need verification.
+  The Ethernet check requires a link, a DHCP lease or the selected static
+  address, and authenticated HTTPS. The kernel config check requires the
+  FTGMAC100 and Realtek PHY drivers. Real PHY routing and the installed
+  board's EEPROM contents still need verification.
 - The login test fetches the dashboard and its JavaScript bundle,
   creates a session, opens the KVM WebSocket, reads the VNC greeting
   and closes the session. Video capture and USB HID are configured.
