@@ -17,6 +17,8 @@ import sizecheck
 SIGNED = ('image-kernel', 'image-rofs', 'image-rwfs', 'image-u-boot', 'MANIFEST', 'publickey')
 MEMBERS = set(SIGNED) | {name + '.sig' for name in SIGNED} | {'image-full.sig'}
 MAX_BYTES = 30 << 20  # bmcweb request body limit
+PROFILES = {'full': 'org.openbmc.EPYCD8.QEMU.Full.Static32V1',
+            'network': 'org.openbmc.EPYCD8.QEMU.Network.Static32V1'}
 
 
 def read_members(raw, partitions):
@@ -65,7 +67,7 @@ def verify_signatures(files, trusted_key):
                 raise ValueError(f'invalid signature for {name}')
 
 
-def check(archive: Path, trusted_key: Path) -> dict:
+def check(archive: Path, trusted_key: Path, expected_profile=None) -> dict:
     layout = sizecheck.layout()
     if not archive.is_file() or archive.stat().st_size > MAX_BYTES:
         raise ValueError('expected a regular update tar within the 30 MiB limit')
@@ -83,8 +85,7 @@ def check(archive: Path, trusted_key: Path) -> dict:
     for line in files['MANIFEST'].decode('utf-8').removesuffix('\n').split('\n'):
         line = line.removesuffix('\r')
         key, sep, value = line.partition('=')
-        if (not sep or not key or not line.isprintable()
-                or (key in fields and key != 'CompatibleName')):
+        if not sep or not key or not line.isprintable() or key in fields:
             raise ValueError(f'invalid or duplicate MANIFEST field: {key!r}')
         fields[key] = value
     for key, expected in [('MachineName', layout['machine']), ('HashType', 'RSA-SHA256'),
@@ -95,7 +96,10 @@ def check(archive: Path, trusted_key: Path) -> dict:
         value = fields.get(key, '')
         if not value or value.strip() != value:
             raise ValueError(f'invalid MANIFEST {key}')
-    return {'version': fields['version'], 'machine': fields['MachineName'],
+    profile = next((p for p, name in PROFILES.items() if fields.get('CompatibleName') == name), None)
+    if profile is None or (expected_profile is not None and profile != expected_profile):
+        raise ValueError('Missing or incompatible EPYCD8 update profile')
+    return {'version': fields['version'], 'machine': fields['MachineName'], 'profile': profile,
             'size_bytes': len(raw), 'sha256': sha256(raw).hexdigest()}
 
 
@@ -104,8 +108,9 @@ if __name__ == '__main__':
     parser.add_argument('archive', type=Path, help='signed .static.mtd.tar')
     parser.add_argument('trusted_key', type=Path,
                         help='independently obtained RSA public key (PEM)')
+    parser.add_argument('--profile', choices=PROFILES, help='require this signed QEMU profile')
     args = parser.parse_args()
     try:
-        print(json.dumps(check(args.archive, args.trusted_key), indent=2))
+        print(json.dumps(check(args.archive, args.trusted_key, args.profile), indent=2))
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

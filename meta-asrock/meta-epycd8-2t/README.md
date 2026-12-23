@@ -58,6 +58,7 @@ paused QEMU instance with an empty virtual flash.
 ```sh
 python3 -B "$layer/tools/sizecheck.py" --layout
 python3 -B -m unittest discover -s "$layer/tools" -v
+python3 -B "$layer/recipes-phosphor/initrdscripts/tests/test_update.py" -v
 bash "$layer/recipes-phosphor/configuration/tests/verify.sh"
 ```
 
@@ -72,9 +73,12 @@ in a fresh directory using the instructions below. In the generated
 configuration replace `EPYCD8_NETWORK = "1"` with `EPYCD8_FULL = "1"`.
 This enables networking and selects the browser dashboard. The standard
 webui-vue recipe needs network access to install npm dependencies.
-Use a separate signing key for this profile. Both profiles have the
-same machine identifier, so sharing keys could allow an update to
-replace the full image with a limited one.
+Use a separate signing key for each profile. Both have the same machine
+identifier. The signed `CompatibleName` distinguishes the full lab
+(`org.openbmc.EPYCD8.QEMU.Full.Static32V1`) from the limited network
+lab (`org.openbmc.EPYCD8.QEMU.Network.Static32V1`). Each new updater
+requires exactly one matching value. Older installations lack this check.
+Rebuild both lab versions when migrating from untagged fixtures.
 
 Use the same `first`, `key` and `update` paths as in
 [the network test](#try-the-api-and-test-an-upgrade). Run the following
@@ -82,6 +86,7 @@ from the build shell after defining those variables.
 
 ```bash
 bash "$layer/recipes-kernel/linux/check-dtb.sh" --full "$first/aspeed-bmc-asrock-epycd8-2t.dtb"
+python3 -B "$layer/tools/updatecheck.py" "$update" "$key" --profile full
 python3 -B "$layer/tools/bootcheck.py" --power-cycle "$first"
 python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --update "$update"
 python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --update "$update" --reject-test
@@ -92,14 +97,34 @@ The last command prints a loopback HTTPS address, the certificate
 fingerprint and the path to a private curl configuration. Use the
 password after `labadmin:` inside the quoted string to log in as
 `labadmin`. Verify the certificate fingerprint before entering it.
-Ctrl-C ends the VM and deletes its credentials. A bare image has no
-shared login. A physical installation needs separate provisioning.
+Ctrl-C ends the VM and removes its private working copy. A bare image
+has no shared login. A physical installation needs separate provisioning.
+
+To reuse a tested VM password, create a private directory outside the
+checkout. The first command below that starts a VM writes the password
+only after the checks pass. The second starts a fresh VM on the same
+signed base and provisions the saved password.
+
+```bash
+private=$(mktemp -d "$HOME/epycd8-login.XXXXXXXX")
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --save-login "$private/login.json"
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --full --login "$private/login.json" --serve
+```
+
+The optional file contains a **plaintext lab password** and the SHA-256
+digest of the signed base archive. The tool requires a 0700 directory and
+a 0600 file owned by the caller, refuses links and never overwrites a file.
+Keep it private. Every new VM has a fresh TLS certificate and a randomly
+generated local unicast MAC address. A restart inside that VM must preserve
+both. This procedure cannot restore a physical BMC account or its settings.
 
 ### What the full checks cover
 
 - U-Boot verifies the FIT hashes. Linux boots from the 32 MiB flash.
   The Ethernet check requires DHCP and an authenticated connection.
-  The first MAC uses the evaluation board's RGMII path. Real PHY routing
+  Linux applies the private overlay's `eth0` address before DHCP. The
+  first MAC uses the evaluation board's RGMII path. The kernel config
+  check requires the FTGMAC100 and Realtek PHY drivers. Real PHY routing
   and the board-specific MAC address still need verification.
 - The login test fetches the dashboard and its JavaScript bundle,
   creates a session, opens the KVM WebSocket, reads the VNC greeting
@@ -120,7 +145,8 @@ shared login. A physical installation needs separate provisioning.
   on a host with a C compiler and libsystemd development files.
 - Before boot the harness checks the SquashFS for service enable links
   and rejects masks for fan control, power, KVM, the web service or
-  sensor daemons. Both update tests repeat the runtime checks after reboot.
+  sensor daemons. It checks the same links in a proposed full upgrade.
+  The update tests repeat the runtime checks after reboot.
   SSH, remote IPMI, host KCS and a physical recovery procedure remain
   outside these tests. There is no automatic rollback.
 
@@ -194,7 +220,7 @@ first="$lab/1.0.0-lab1"
 key="$lab/NetworkLab.pem"
 update="$lab/1.0.1-lab2/obmc-phosphor-image-epycd8-2t.static.mtd.tar"
 bash "$layer/recipes-kernel/linux/check-dtb.sh" --network "$first/aspeed-bmc-asrock-epycd8-2t.dtb"
-python3 -B "$layer/tools/updatecheck.py" "$update" "$key"
+python3 -B "$layer/tools/updatecheck.py" "$update" "$key" --profile network
 python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --update "$update"
 python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --update "$update" --reject-test
 python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --serve
@@ -215,7 +241,8 @@ path in that command to explore the following resources.
 - `/redfish/v1/Chassis/EPYCD8_2T_QEMU/Sensors` lists the simulated sensor.
 - `/redfish/v1/UpdateService` advertises the upload URI and firmware inventory.
 
-Stop the VM with Ctrl-C. Its writable state and credentials are temporary.
+Stop the VM with Ctrl-C. Its writable state and credentials are temporary
+unless you explicitly saved a login.
 Combine `--serve` with `--update` to inspect the upgraded VM.
 
 ### How installation works
@@ -228,15 +255,22 @@ Combine `--serve` with `--update` to inspect the upgraded VM.
    targets `/redfish/v1/Managers/bmc` with `@Redfish.OperationApplyTime`
    set to `OnReset`.
 3. HTTP 202 starts a task. Poll its `@odata.id` for `Completed` and `OK`.
-   The updater verifies signatures and stages the complete set in RAM.
+   The updater verifies signatures and the profile before staging the
+   complete set in RAM.
    A BMC `Manager.Reset` with `GracefulRestart` triggers the shutdown
-   script to program and verify each partition. The signed empty
-   `image-rwfs` leaves the writable filesystem intact.
-4. After reboot the test verifies the same certificate and login, DHCP,
+   script to compare the three signed payloads to their flash ranges
+   before the first erase. It skips equal payloads, writes and verifies
+   only changes, and stops on a read or programming failure. The signed
+   empty `image-rwfs` leaves the writable filesystem intact.
+4. After reboot the test verifies the same certificate, MAC and login, DHCP,
    the new version in both Manager and firmware inventory, the shutdown
-   confirmation and the signed partition bytes. The rejection test damages
-   one signature in memory, requires a failed task and checks that reboot
-   leaves the original version and partition contents intact.
+   confirmation, each expected write or skip and the signed partition
+   bytes. The rejection test damages one signature in memory. For a
+   separate compatibility test, `--profile-test` requires an archive
+   carrying the opposite profile and a valid signature from the trusted
+   lab key. Only use a disposable test fixture. Both tests require a
+   failed task and verify the original version and all bytes outside
+   the writable overlay after reboot.
 
 This is single-bank flash. Staging a complete set protects against an
 incomplete copy in RAM. A power cut during programming can still leave
@@ -263,6 +297,26 @@ cannot prove that the system fits. The size and boot checks do not
 authenticate firmware or establish hardware compatibility.
 
 ## Before any hardware trial
+
+The QEMU layout overlaps both AMI configuration regions. A raw write
+would destroy those copies. The signed update checks run only inside
+OpenBMC and cannot protect against an external flash writer.
+
+For an EPYCD8 running AMI 02.20.00, compare two independent full-chip
+reads privately on the workstation. Keep the original untouched.
+
+```bash
+python3 -B "$layer/tools/backupcheck.py" "$first_read" "$second_read"
+```
+
+The checker reads regular files only. It requires distinct files with
+identical 32 MiB contents, checks AMI headers and wrapped kernel and
+root filesystem CRCs, and looks for JFFS2 node headers in both
+configuration regions. It rejects the known vendor download and QEMU
+layout. A match cannot prove independent reads, correct board identity,
+complete configuration or a working restore. Store dumps offline and
+privately. They may contain passwords, keys and network configuration.
+Verify the programmer, voltage and a restore on a spare before any trial.
 
 Establish independent recovery and a verified backup of the board's own
 flash, including per-board identity and network data. Confirm the NOR part,

@@ -36,7 +36,8 @@ class UpdateCheckTests(unittest.TestCase):
             'image-rwfs': b'',
             'MANIFEST': (b'purpose=xyz.openbmc_project.Software.Version.VersionPurpose.BMC\n'
                          b'version=1.0.0-lab2\nBuildId=123\nKeyType=Test\nHashType=RSA-SHA256\n'
-                         b'MachineName=epycd8-2t\n'),
+                         b'MachineName=epycd8-2t\n'
+                         b'CompatibleName=org.openbmc.EPYCD8.QEMU.Full.Static32V1\n'),
             'publickey': cls.trusted.read_bytes(),
         }
         for name in list(cls.fixture):
@@ -66,13 +67,29 @@ class UpdateCheckTests(unittest.TestCase):
     def test_signed_archive_and_independent_trust(self):
         self.write(self.fixture)
         result = updatecheck.check(self.archive, self.trusted)
-        self.assertEqual(result, {'machine': 'epycd8-2t', 'version': '1.0.0-lab2',
+        self.assertEqual(result, {'machine': 'epycd8-2t', 'version': '1.0.0-lab2', 'profile': 'full',
                                   'size_bytes': self.archive.stat().st_size,
                                   'sha256': sha256(self.archive.read_bytes()).hexdigest()})
         other = self.trusted.with_name('other.pem')
         openssl('pkey', '-pubout', '-out', other, data=openssl('genpkey', '-algorithm', 'RSA'))
         with self.assertRaisesRegex(ValueError, 'trusted'):
             updatecheck.check(self.archive, other)
+
+    def test_profile_is_mandatory_unique_and_signed(self):
+        manifest, tag = self.fixture['MANIFEST'].split(b'CompatibleName=')
+        tag = b'CompatibleName=' + tag
+        self.write({**self.fixture, 'MANIFEST': manifest + tag.replace(b'.Full.', b'.Network.')})
+        with self.assertRaisesRegex(ValueError, 'signature for MANIFEST'):
+            updatecheck.check(self.archive, self.trusted, 'network')
+        for tags in (b'', tag * 2, tag.replace(b'QEMU', b'Hardware'),
+                     tag.replace(b'Static32V1', b'Static64V1'), tag.replace(b'.Full.', b'.Network.')):
+            data = manifest + tags
+            files = {**self.fixture, 'MANIFEST': data, 'MANIFEST.sig': self.sign(data)}
+            files['image-full.sig'] = self.aggregate(files)
+            self.write(files)
+            with self.subTest(tags=tags), self.assertRaisesRegex(ValueError, 'profile|duplicate'):
+                updatecheck.check(self.archive, self.trusted, 'full')
+        self.assertEqual(updatecheck.check(self.archive, self.trusted, 'network')['profile'], 'network')
 
     def test_individual_and_aggregate_signatures(self):
         for name in ('image-u-boot', 'image-kernel', 'image-rofs', 'image-rwfs.sig',

@@ -1,0 +1,91 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] Avoid rewriting matching EPYCD8 static partitions
+
+Compare all three payloads before any erase and stop on a failed read
+or write. Only the authenticated pending directory opts into this policy.
+The EPYCD8 initramfs provides BusyBox ash with pipefail and cmp -n.
+
+Upstream-Status: Inappropriate [local static layout and update policy]
+---
+diff --git a/obmc-update.sh b/obmc-update.sh
+--- a/obmc-update.sh
++++ b/obmc-update.sh
+@@ -219,8 +219,54 @@
+ 	done
+ done
+ 
++# Only the signed, atomically staged split update uses this path. Preflight
++# every comparison before the first erase. Keep legacy reset/recovery intact.
++epycd8_compare() {
++	set -- "$image"*
++	if test "$#" -ne 4 || test ! -f "${image}rwfs" || test -s "${image}rwfs"
++	then
++		echoerr "EPYCD8_UPDATE invalid partition set"
++		return 1
++	fi
++	for part in kernel rofs u-boot
++	do
++		f=$image$part
++		m=$(findmtd "$part")
++		if test ! -f "$f" || test ! -s "$f" || test -z "$m"
++		then
++			echoerr "EPYCD8_UPDATE invalid $part"
++			return 1
++		fi
++		bytes=$(stat -L -c %s "$f") || return 1
++		# MTD partitions can have unused space after the payload.
++		if cmp -s -n "$bytes" "$f" "/dev/$m"
++		then
++			printf ' %s ' "$part"
++		elif test "$?" -eq 1
++		then
++			# cmp also returns 1 for early EOF. Confirm the entire
++			# range is readable without buffering another image in RAM.
++			blocks=$(((bytes + 65535) / 65536))
++			count=$(
++				set -o pipefail || exit 1
++				dd if="/dev/$m" bs=65536 count="$blocks" | wc -c
++			) && test "$count" -ge "$bytes" && continue
++			echoerr "EPYCD8_UPDATE read failed $part"
++			return 1
++		else
++			echoerr "EPYCD8_UPDATE comparison failed $part"
++			return 1
++		fi
++	done
++	return 0
++}
++
+ if test -n "$doflash"
+ then
++	if test "$image" = /run/initramfs/pending/image-
++	then
++		unchanged=$(epycd8_compare) || exit 1
++	fi
+ 	for f in $imglist
+ 	do
+ 		if test ! -s "$f"
+@@ -230,6 +276,23 @@
+ 			continue
+ 		fi
+ 		m=$(findmtd "${f#"$image"}")
++		if test "$image" = /run/initramfs/pending/image-
++		then
++			part=${f#"$image"}
++			case "$unchanged" in
++			*" $part "*)
++				echo "EPYCD8_UPDATE unchanged $part" ;;
++			*)
++				if ! flashcp -v "$f" "/dev/$m"
++				then
++					echoerr "EPYCD8_UPDATE flash failed $part"
++					exit 1
++				fi
++				echo "EPYCD8_UPDATE programmed $part" ;;
++			esac
++			rm "$f" || exit 1
++			continue
++		fi
+ 		echo "Updating ${f#"$image"}..."
+ 		flashcp -v "$f" "/dev/$m" && rm "$f"
+ 	done

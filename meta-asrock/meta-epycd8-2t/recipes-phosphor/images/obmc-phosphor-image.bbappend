@@ -52,3 +52,6 @@ epycd8_mask_backends() {
         [ "$(readlink "$units/$unit")" = /dev/null ] || bbfatal "Failed to mask $unit"
     done
 }
+
+# The image class includes this field in the signed split-tar MANIFEST.
+OBMC_COMPATIBLE_NAMES:epycd8-2t = "${@d.getVar('EPYCD8_UPDATE_PROFILE') if d.getVar('EPYCD8_NETWORK') == '1' else ''}"

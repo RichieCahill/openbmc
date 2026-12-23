@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 from pathlib import Path
+import re
 import secrets
 import shlex
 import socket
@@ -18,6 +19,7 @@ import time
 
 import bootcheck
 import fullcheck
+import labidentity
 import sizecheck
 import updatecheck
 
@@ -28,7 +30,7 @@ UPDATE = '/redfish/v1/UpdateService'
 TAR = 'obmc-phosphor-image-epycd8-2t.static.mtd.tar'
 
 
-def provision(deploy, work):
+def provision(deploy, work, password):
     """Keep credentials out of the read-only image, command line and log."""
     report = bootcheck.check_deploy(deploy)
     if report['partitions']['rwfs']['size_bytes']:
@@ -39,7 +41,6 @@ def provision(deploy, work):
     # Host umask may be 077. Non-root daemons must still traverse /etc.
     for directory in (work / 'root', work / 'root/cow', cow, cow / 'ssl', https.parent, https):
         directory.chmod(0o755)
-    password = secrets.token_urlsafe(18)
     password_hash = subprocess.check_output(
         ['openssl', 'passwd', '-6', '-stdin'], input=password.encode() + b'\n').strip()
     shadow = subprocess.check_output(
@@ -59,6 +60,16 @@ def provision(deploy, work):
         raise ValueError('Expected a network lab image with locked accounts')
     (cow / 'shadow').write_bytes(b'\n'.join(lines) + b'\n')
     (cow / 'shadow').chmod(0o600)
+    # The EVB U-Boot picks a new MAC on every reset. Give this private
+    # VM a local unicast address before DHCP, independent of the password.
+    mac = (b'\x02' + secrets.token_bytes(5)).hex(':')
+    network = cow / 'systemd/network'
+    network.mkdir(parents=True)
+    network.parent.chmod(0o755)
+    network.chmod(0o755)
+    link = network / '10-epycd8-lab.link'
+    link.write_text(f'[Match]\nOriginalName=eth0\n\n[Link]\nMACAddress={mac}\n')
+    link.chmod(0o644)
     cert = work / 'cert.pem'
     server = https / 'server.pem'
     subprocess.run(['openssl', 'req', '-x509', '-newkey', 'ec',
@@ -83,7 +94,7 @@ def provision(deploy, work):
     with (work / 'flash').open('r+b') as flash:
         flash.seek(rwfs['offset_bytes'])
         flash.write(overlay)
-    return password
+    return mac
 
 
 def start(work, port):
@@ -168,10 +179,12 @@ def wait_boot(vm, work, client, version, reboot=False):
     raise TimeoutError(f'No authenticated Redfish response from {version}')
 
 
-def inspect_manager(client, version):
+def inspect_manager(client, version, mac):
     if client.request(UPDATE, auth=False)[0] != 401:
         raise RuntimeError('Expected HTTP 401 for an anonymous management request')
     nic = client.get(MANAGER + '/EthernetInterfaces/eth0')
+    if nic.get('MACAddress', '').lower() != mac:
+        raise RuntimeError('Unexpected management MAC address')
     if nic.get('LinkStatus') != 'LinkUp' or not any(
             addr.get('AddressOrigin') == 'DHCP' and addr.get('Address')
             for addr in nic['IPv4Addresses']):
@@ -206,26 +219,42 @@ def check_task(client, response, reject):
     raise TimeoutError('Firmware task did not finish')
 
 
-def read_bundle(path, key):
-    report = updatecheck.check(path, key)
+def read_bundle(path, key, profile):
+    report = updatecheck.check(path, key, profile)
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != report['sha256']:
         raise ValueError('Update changed after verification')
     return report['version'], raw
 
 
-def compare_partitions(raw, archive):
+def expected_actions(raw, archive):
     parts = sizecheck.layout()['partitions']
+    actions = {}
     with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as tar:
         for part in ('u-boot', 'kernel', 'rofs'):
             offset = parts[part]['offset_bytes']
             expected = tar.extractfile('image-' + part).read()
-            if raw[offset:offset + len(expected)] != expected:
-                raise ValueError(f'{part} differs from the signed update')
+            match = raw[offset:offset + len(expected)] == expected
+            actions[part] = 'unchanged' if match else 'programmed'
+    return actions
 
 
-def exercise(client, work, vm, version, service, target, reject):
+def compare_partitions(raw, archive):
+    for part, action in expected_actions(raw, archive).items():
+        if action != 'unchanged':
+            raise ValueError(f'{part} differs from the signed update')
+
+
+def check_actions(log, actions):
+    found = re.findall(rb'EPYCD8_UPDATE (unchanged|programmed) ([\w-]+)', log)
+    if sorted(found) != sorted((v.encode(), k.encode()) for k, v in actions.items()):
+        raise RuntimeError('Shutdown partition actions do not match the signed payloads')
+
+
+def exercise(client, work, vm, version, service, target, reject, profile_test, mac):
     new_version, archive = target
+    before = (work / 'flash').read_bytes()
+    rejecting = reject or profile_test
     if new_version == version:
         raise ValueError('Choose a distinct target firmware version')
     if reject:
@@ -234,22 +263,30 @@ def exercise(client, work, vm, version, service, target, reject):
         damaged = bytearray(archive)
         damaged[offset] ^= 1
         archive = bytes(damaged)
-    check_task(client, client.upload(service, archive), reject)
+    check_task(client, client.upload(service, archive), rejecting)
     status, _ = client.request(MANAGER + '/Actions/Manager.Reset',
                                b'{"ResetType":"GracefulRestart"}')
     if status not in (200, 202, 204):
         raise RuntimeError(f'BMC restart returned HTTP {status}')
-    expected = version if reject else new_version
+    expected = version if rejecting else new_version
     log = wait_boot(vm, work, client, expected, reboot=True)
-    inspect_manager(client, expected)
-    if reject:
-        if b'Pinging watchdog with args' in log or b'Flash update completed.' in log:
+    inspect_manager(client, expected, mac)
+    after = (work / 'flash').read_bytes()
+    if rejecting:
+        if any(marker in log for marker in (b'Pinging watchdog with args', b'Flash update completed.',
+                                            b'EPYCD8_UPDATE')):
             raise RuntimeError('Update attempted after rejection')
-    else:
-        if b'Flash update completed.' not in log:
-            raise RuntimeError('Missing shutdown flash confirmation')
-        compare_partitions((work / 'flash').read_bytes(), archive)
-    return expected
+        end = sizecheck.layout()['partitions']['rwfs']['offset_bytes']
+        if before[:end] != after[:end]:
+            raise RuntimeError('Flash outside rwfs changed after rejection')
+        return {'after_reboot': expected, 'unchanged_outside_rwfs': True,
+                'update': 'wrong profile rejected' if profile_test else 'invalid signature rejected'}
+    if b'Flash update completed.' not in log:
+        raise RuntimeError('Missing shutdown flash confirmation')
+    actions = expected_actions(before, archive)
+    check_actions(log, actions)
+    compare_partitions(after, archive)
+    return {'after_reboot': expected, 'partitions': actions, 'update': 'signed update applied'}
 
 
 def serve(work, port, password, full=False):
@@ -267,15 +304,25 @@ def serve(work, port, password, full=False):
                       '--config', str(config), f'https://{HOST}:{port}{MANAGER}']), flush=True)
 
 
-def run(deploy, key, update=None, reject=False, interactive=False, full=False):
-    version, original = read_bundle(deploy / TAR, key)
-    target = read_bundle(update, key) if update else None
+def run(deploy, key, update=None, reject=False, interactive=False, full=False,
+        profile_test=False, save_login=None, login=None):
+    profile = 'full' if full else 'network'
+    version, original = read_bundle(deploy / TAR, key, profile)
+    other = 'network' if full else 'full'
+    target = read_bundle(update, key, other if profile_test else profile) if update else None
+    binding = hashlib.sha256(original).hexdigest()
+    password = labidentity.load(login, binding) if login else secrets.token_urlsafe(18)
     with tempfile.TemporaryDirectory(prefix='epycd8-redfish-') as folder:
         work = Path(folder)
-        password = provision(deploy, work)
+        mac = provision(deploy, work, password)
         compare_partitions((work / 'flash').read_bytes(), original)
         if full:
             fullcheck.check_units(deploy / 'image-rofs')
+            if target and not profile_test:
+                with tarfile.open(fileobj=io.BytesIO(target[1]), mode='r:') as tar:
+                    rofs = work / 'target-rofs'
+                    rofs.write_bytes(tar.extractfile('image-rofs').read())
+                    fullcheck.check_units(rofs)
         with socket.socket() as listener:
             listener.bind((HOST, 0))
             port = listener.getsockname()[1]
@@ -283,18 +330,22 @@ def run(deploy, key, update=None, reject=False, interactive=False, full=False):
         vm = start(work, port)
         try:
             wait_boot(vm, work, client, version)
-            service = inspect_manager(client, version)
-            result = {'initial_version': version, 'verified_https': True,
+            service = inspect_manager(client, version, mac)
+            result = {'initial_version': version, 'profile': profile, 'verified_https': True,
+                      'restored_lab_login': bool(login),
                       'anonymous_status': 401, 'dhcp': True, 'physical_hardware_tested': False}
             if full:
                 result['full'] = fullcheck.verify(client, work, password)
             if target:
-                result['after_reboot'] = exercise(client, work, vm, version, service, target, reject)
-                if reject:
+                result.update(exercise(client, work, vm, version, service, target, reject, profile_test, mac))
+                result['management_mac_preserved'] = True
+                if reject or profile_test:
                     compare_partitions((work / 'flash').read_bytes(), original)
-                result['update'] = 'invalid signature rejected' if reject else 'signed update applied'
                 if full:
                     result['full_after_reboot'] = fullcheck.verify(client, work, password)
+            if save_login:
+                labidentity.save(save_login, password, binding)
+                result['saved_lab_login'] = True
             if interactive:
                 serve(work, port, password, full)
                 try:
@@ -317,12 +368,18 @@ if __name__ == '__main__':
     parser.add_argument('deploy', type=Path, help='network-enabled source deployment directory')
     parser.add_argument('trusted_key', type=Path, help='independently obtained RSA public key')
     parser.add_argument('--update', type=Path, help='signed .static.mtd.tar for a different version')
-    parser.add_argument('--reject-test', action='store_true', help='damage a signature in the VM test')
+    negative = parser.add_mutually_exclusive_group()
+    negative.add_argument('--reject-test', action='store_true', help='damage a signature in the VM test')
+    negative.add_argument('--profile-test', action='store_true',
+                          help='expect the VM to reject a signed update for the opposite profile')
+    identity = parser.add_mutually_exclusive_group()
+    identity.add_argument('--save-login', type=Path, help='save VM password to a new owner-only file')
+    identity.add_argument('--login', type=Path, help='restore a saved VM login for this signed base')
     parser.add_argument('--full', action='store_true',
                         help='check dashboard, KVM, sensors and simulated host power on the full VM')
     parser.add_argument('--serve', action='store_true', help='keep the loopback VM running until Ctrl-C')
     args = parser.parse_args()
-    if args.reject_test and not args.update:
-        parser.error('--reject-test requires --update')
-    print(json.dumps(run(args.deploy, args.trusted_key, args.update, args.reject_test, args.serve, args.full),
-                     indent=2))
+    if (args.reject_test or args.profile_test) and not args.update:
+        parser.error('rejection tests require --update')
+    print(json.dumps(run(args.deploy, args.trusted_key, args.update, args.reject_test,
+                         args.serve, args.full, args.profile_test, args.save_login, args.login), indent=2))

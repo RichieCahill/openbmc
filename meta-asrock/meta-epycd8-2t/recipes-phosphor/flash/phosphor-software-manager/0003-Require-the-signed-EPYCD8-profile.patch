@@ -1,0 +1,29 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] Check the signed EPYCD8 profile before activation
+
+A signed limited image could otherwise replace a full image if a build
+reused the same signing key. Require one exact CompatibleName after
+signature verification, before either activation path can stage data.
+
+Upstream-Status: Inappropriate [local emulator profiles]
+---
+diff --git a/bmc/activation.cpp b/bmc/activation.cpp
+--- a/bmc/activation.cpp
++++ b/bmc/activation.cpp
+@@ -95,6 +95,16 @@
+             using InvalidSignatureErr = sdbusplus::error::xyz::openbmc_project::
+                 software::version::InvalidSignature;
+             report<InvalidSignatureErr>();
++            return softwareServer::Activation::activation(
++                softwareServer::Activation::Activations::Failed);
++        }
++        // Check the authenticated manifest before staging any partition.
++        // Both emulator profiles use the same MachineName.
++        const auto profiles = VersionClass::getRepeatedValues(
++            uploadDir / versionId / MANIFEST_FILE_NAME, "CompatibleName");
++        if (profiles.size() != 1 || profiles.front() != "@EPYCD8_PROFILE@")
++        {
++            error("Incompatible EPYCD8 update profile");
+             return softwareServer::Activation::activation(
+                 softwareServer::Activation::Activations::Failed);
+         }

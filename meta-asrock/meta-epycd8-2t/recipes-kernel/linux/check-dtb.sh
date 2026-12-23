@@ -58,6 +58,10 @@ if (( network )); then
     rgmii=$(fdtget -t x "$dtb" "$pins/rgmii1_default" phandle)
     mdio=$(fdtget -t x "$dtb" "$pins/mdio1_default" phandle)
     expect x "$mac0" pinctrl-0 "$rgmii $mdio"
+    if fdtget -p "$dtb" "$mac0" | grep -qx use-ncsi; then
+        echo 'First MAC unexpectedly selects NC-SI instead of the dedicated PHY' >&2
+        exit 1
+    fi
 else
     expect s "$mac0" status disabled
 fi
@@ -148,7 +152,7 @@ if (( $# == 2 )); then
               SPI_ASPEED_SMC SQUASHFS JFFS2_FS RD_XZ I2C_ASPEED HWMON SENSORS_LM75 IO_URING)
     forbidden='DEVMEM|DRM'
     if (( network )); then
-        required+=(FTGMAC100)
+        required+=(FTGMAC100 PHYLIB MDIO_BUS REALTEK_PHY)
     fi
     if (( full )); then
         required+=(GPIO_ASPEED GPIO_CDEV GPIO_CDEV_V1 GPIO_SIM CONFIGFS_FS

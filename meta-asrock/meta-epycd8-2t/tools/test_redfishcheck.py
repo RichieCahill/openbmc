@@ -1,15 +1,59 @@
 """Tests for the evidence required by the loopback Redfish harness."""
 from email.parser import BytesParser
+import io
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import redfishcheck as rf
 
 
 class RedfishTests(unittest.TestCase):
+    def test_partition_actions_must_match_original_flash(self):
+        raw = bytearray(0x4c0000 + 100)
+        raw[:4] = b'boot'
+        raw[0x80000:0x80006] = b'kernel'
+        bundle = io.BytesIO()
+        with tarfile.open(mode='w', fileobj=bundle) as tar:
+            for part, body in [('u-boot', b'boot'), ('kernel', b'kernel'), ('rofs', b'rofs')]:
+                entry = tarfile.TarInfo('image-' + part)
+                entry.size = len(body)
+                tar.addfile(entry, io.BytesIO(body))
+        actions = rf.expected_actions(raw, bundle.getvalue())
+        self.assertEqual(actions, {'u-boot': 'unchanged', 'kernel': 'unchanged', 'rofs': 'programmed'})
+        with self.assertRaisesRegex(ValueError, 'rofs'):
+            rf.compare_partitions(raw, bundle.getvalue())
+        log = (b'EPYCD8_UPDATE unchanged kernel\r\nEPYCD8_UPDATE programmed rofs\r\n'
+               b'EPYCD8_UPDATE unchanged u-boot\r\n')
+        rf.check_actions(log, actions)
+        for bad in (b'', log + log, log.replace(b'unchanged u-boot', b'programmed u-boot')):
+            with self.assertRaisesRegex(RuntimeError, 'partition actions'):
+                rf.check_actions(bad, actions)
+
+    def test_wrong_profile_must_leave_flash_intact(self):
+        client = Mock()
+        client.request.return_value = (202, {})
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            flash = work / 'flash'
+            flash.write_bytes(b'old')
+            with (patch.object(rf, 'check_task') as task,
+                  patch.object(rf, 'inspect_manager'),
+                  patch.object(rf, 'wait_boot', return_value=b'boot') as boot):
+                params = (client, work, Mock(), 'old', {}, ('new', b'signed'), False, True, 'mac')
+                self.assertTrue(rf.exercise(*params)['unchanged_outside_rwfs'])
+                client.upload.assert_called_once_with({}, b'signed')
+                self.assertTrue(task.call_args.args[-1])
+                boot.return_value = b'EPYCD8_UPDATE programmed rofs'
+                with self.assertRaisesRegex(RuntimeError, 'attempted'):
+                    rf.exercise(*params)
+                boot.side_effect = lambda *a, **kw: flash.write_bytes(b'bad') and b'boot'
+                with self.assertRaisesRegex(RuntimeError, 'changed after rejection'):
+                    rf.exercise(*params)
+
     def test_multipart(self):
         client = Mock()
         path = rf.UPDATE + '/update-multipart'
@@ -70,17 +114,21 @@ class RedfishTests(unittest.TestCase):
     def test_management_access(self):
         client = Mock()
         client.request.return_value = (401, {})
-        link = {'LinkStatus': 'LinkUp', 'IPv4Addresses': [
+        mac = '02:ab:12:34:56:78'
+        link = {'LinkStatus': 'LinkUp', 'MACAddress': mac.upper(), 'IPv4Addresses': [
             {'AddressOrigin': 'DHCP', 'Address': '10.0.2.15'}]}
         service = {'ServiceEnabled': True, 'FirmwareInventory': {'@odata.id': '/inventory'}}
         inventory = {'Members': [{'@odata.id': '/inventory/a'}]}
         entry = {'Version': 'new', 'Updateable': True}
         client.get.side_effect = [link, service, inventory, entry]
-        self.assertEqual(rf.inspect_manager(client, 'new'), service)
+        self.assertEqual(rf.inspect_manager(client, 'new', mac), service)
         client.request.assert_called_with(rf.UPDATE, auth=False)
         client.get.side_effect = [link, service, inventory, entry]
         with self.assertRaisesRegex(RuntimeError, 'inventory'):
-            rf.inspect_manager(client, 'old')
+            rf.inspect_manager(client, 'old', mac)
+        client.get.side_effect = [link]
+        with self.assertRaisesRegex(RuntimeError, 'MAC address'):
+            rf.inspect_manager(client, 'new', '02:00:00:00:00:01')
         client.request.return_value = (200, {})
         with self.assertRaisesRegex(RuntimeError, '401'):
-            rf.inspect_manager(client, 'new')
+            rf.inspect_manager(client, 'new', mac)
