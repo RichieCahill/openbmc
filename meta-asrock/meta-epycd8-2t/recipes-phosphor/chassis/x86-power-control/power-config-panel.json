@@ -1,0 +1,8 @@
+{
+    "gpio_configs": [],
+    "timing_configs": {
+        "PowerCycleMs": 12000,
+        "PowerOKWatchdogMs": 8000,
+        "GracefulPowerOffS": 30
+    }
+}

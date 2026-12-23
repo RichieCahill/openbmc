@@ -3,12 +3,14 @@
 set -euo pipefail
 network=0
 full=0
+panel=0
 case ${1-} in
     --network) network=1; shift ;;
     --full) network=1; full=1; shift ;;
+    --panel) network=1; full=1; panel=1; shift ;;
 esac
 if (( $# < 1 || $# > 2 )); then
-    echo "Usage: $0 [--network|--full] aspeed-bmc-asrock-epycd8-2t.dtb [kernel.config]" >&2
+    echo "Usage: $0 [--network|--full|--panel] aspeed-bmc-asrock-epycd8-2t.dtb [kernel.config]" >&2
     exit 2
 fi
 dtb=$1
@@ -91,16 +93,44 @@ for device in "$gpio" "$pwm" "$adc" "$video" "$vhub"; do
     expect s "$device" status "$status"
 done
 if (( full )); then
-    # Only the simulated bank may claim host power lines.
+    # No raw GPIO hogs or line names for the host buttons.
     if [[ -n $(fdtget -l "$dtb" "$gpio") ]] || fdtget -p "$dtb" "$gpio" | grep -qx gpio-line-names; then
-        echo 'Physical host GPIOs must remain unclaimed' >&2
+        echo 'Unexpected GPIO hogs or named physical lines' >&2
         exit 1
     fi
-    expect s /gpio-sim compatible gpio-simulator
-    expect s /gpio-sim/bank0 gpio-sim,label epycd8-host-sim
-    expect u /gpio-sim/bank0 ngpios 6
-    expect s /gpio-sim/bank0 gpio-line-names \
-        'SIM_PSU_GOOD SIM_POWER_OUT SIM_RESET_OUT SIM_POST_COMPLETE SIM_POWER_BUTTON SIM_RESET_BUTTON'
+    pin_id=$(fdtget -t u "$dtb" "$pins" phandle)
+    if (( panel )); then
+        if fdtget -p "$dtb" /gpio-sim &>/dev/null; then
+            echo 'Unexpected simulated GPIO bank in panel build' >&2
+            exit 1
+        fi
+        gp=$(fdtget -t u "$dtb" "$gpio" phandle)
+        expect u "$gpio" gpio-ranges "$pin_id 0 0 24 $pin_id 28 28 204"
+        expect s /epycd8-panel compatible asrock,epycd8-panel
+        expect u /epycd8-panel aspeed,scu "$(fdtget -t u "$dtb" /ahb/apb/syscon@1e6e2000 phandle)"
+        expect u /epycd8-panel panel-gpios "$gp 24 1 $gp 25 1 $gp 26 1 $gp 27 1"
+        expect u /epycd8-panel power-good-gpios "$gp 217 0"
+        expect s /epycd8-panel pinctrl-names buttons
+        button_pins=()
+        for i in 0 2; do
+            group="$pins/gpid${i}_default"
+            expect s "$group" function "GPID$i"
+            expect s "$group" groups "GPID$i"
+            button_pins+=("$(fdtget -t x "$dtb" "$group" phandle)")
+        done
+        expect x /epycd8-panel pinctrl-0 "${button_pins[*]}"
+    else
+        if fdtget -p "$dtb" /epycd8-panel &>/dev/null; then
+            echo 'Unexpected panel controller in gpio-sim build' >&2
+            exit 1
+        fi
+        expect u "$gpio" gpio-ranges "$pin_id 0 0 232"
+        expect s /gpio-sim compatible gpio-simulator
+        expect s /gpio-sim/bank0 gpio-sim,label epycd8-host-sim
+        expect u /gpio-sim/bank0 ngpios 6
+        expect s /gpio-sim/bank0 gpio-line-names \
+            'SIM_PSU_GOOD SIM_POWER_OUT SIM_RESET_OUT SIM_POST_COMPLETE SIM_POWER_BUTTON SIM_RESET_BUTTON'
+    fi
 
     [[ $(fdtget -l "$dtb" "$pwm" | wc -l) -eq 4 ]] || { echo 'Expected four PWM outputs' >&2; exit 1; }
     pwm_pins=()

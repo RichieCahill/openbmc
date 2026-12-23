@@ -5,24 +5,35 @@ EPYCD8_POWER_FILES = " \
     file://epycd8-qemu-host.service \
     file://10-epycd8-qemu-host.conf \
 "
-SRC_URI:append:epycd8-2t = "${@d.getVar('EPYCD8_POWER_FILES') if d.getVar('EPYCD8_FULL') == '1' else ''}"
+DEPENDS:append:epycd8-2t = "${@' phosphor-dbus-interfaces' if d.getVar('EPYCD8_PANEL') == '1' else ''}"
+EPYCD8_PANEL_FILES = " \
+    file://0001-Use-the-EPYCD8-panel-controller.patch \
+    file://epycd8-panel.hpp \
+    file://power-config-panel.json \
+"
+SRC_URI:append:epycd8-2t = "${@d.getVar('EPYCD8_PANEL_FILES' if d.getVar('EPYCD8_PANEL') == '1' else 'EPYCD8_POWER_FILES') if d.getVar('EPYCD8_FULL') == '1' else ''}"
 PACKAGE_ARCH:epycd8-2t = "${MACHINE_ARCH}"
 
 do_configure:prepend:epycd8-2t() {
-    if [ "${EPYCD8_FULL}" = 1 ]; then
+    if [ "${EPYCD8_PANEL}" = 1 ] && [ "${EPYCD8_FULL}" = 1 ]; then
+        install -m 0644 "${UNPACKDIR}/epycd8-panel.hpp" "${S}/src/epycd8-panel.hpp"
+    elif [ "${EPYCD8_FULL}" = 1 ]; then
         install -m 0644 "${UNPACKDIR}/epycd8-qemu-host.c" "${S}/epycd8-qemu-host.c"
     fi
 }
 
 do_compile:append:epycd8-2t() {
-    if [ "${EPYCD8_FULL}" = 1 ]; then
+    if [ "${EPYCD8_FULL}" = 1 ] && [ "${EPYCD8_PANEL}" != 1 ]; then
         ${CC} ${CPPFLAGS} ${CFLAGS} "${S}/epycd8-qemu-host.c" \
             -o "${B}/epycd8-qemu-host" ${LDFLAGS} -lsystemd
     fi
 }
 
 do_install:append:epycd8-2t() {
-    if [ "${EPYCD8_FULL}" = 1 ]; then
+    if [ "${EPYCD8_PANEL}" = 1 ] && [ "${EPYCD8_FULL}" = 1 ]; then
+        install -m 0644 "${UNPACKDIR}/power-config-panel.json" \
+            "${D}${datadir}/${BPN}/power-config-host0.json"
+    elif [ "${EPYCD8_FULL}" = 1 ]; then
         install -m 0644 "${UNPACKDIR}/power-config-host0.json" \
             "${D}${datadir}/${BPN}/power-config-host0.json"
         install -m 0755 "${B}/epycd8-qemu-host" "${D}${bindir}/"

@@ -91,6 +91,19 @@ class UpdateCheckTests(unittest.TestCase):
                 updatecheck.check(self.archive, self.trusted, 'full')
         self.assertEqual(updatecheck.check(self.archive, self.trusted, 'network')['profile'], 'network')
 
+    def test_panel_has_separate_signed_compatibility(self):
+        data = self.fixture['MANIFEST'].replace(b'.Full.', b'.Panel.')
+        files = {**self.fixture, 'MANIFEST': data, 'MANIFEST.sig': self.sign(data)}
+        files['image-full.sig'] = self.aggregate(files)
+        self.write(files)
+        self.assertEqual(updatecheck.check(self.archive, self.trusted, 'panel')['profile'], 'panel')
+        for other in ('network', 'full'):
+            with self.assertRaisesRegex(ValueError, 'profile'):
+                updatecheck.check(self.archive, self.trusted, other)
+        self.write(self.fixture)
+        with self.assertRaisesRegex(ValueError, 'profile'):
+            updatecheck.check(self.archive, self.trusted, 'panel')
+
     def test_individual_and_aggregate_signatures(self):
         for name in ('image-u-boot', 'image-kernel', 'image-rofs', 'image-rwfs.sig',
                      'MANIFEST', 'publickey.sig', 'image-full.sig'):

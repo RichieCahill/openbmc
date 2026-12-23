@@ -1,0 +1,361 @@
+From: EPYCD8-2T QEMU lab <epycd8-2t@localhost>
+Subject: [PATCH] gpio: add EPYCD8 AST2500 front-panel handoff
+
+Take over one GPID pair temporarily for authenticated host actions.
+Keep the release in the kernel so userspace need not stay alive.
+This separate lab target exercises the ASPEED GPIO and SCU devices.
+
+Upstream-Status: Inappropriate [board-specific experimental interface]
+---
+--- a/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
++++ b/arch/arm/boot/dts/aspeed/aspeed-bmc-asrock-epycd8-2t.dts
+@@ -2,6 +2,7 @@
+ /dts-v1/;
+ 
+ #include "aspeed-g5.dtsi"
++#include <dt-bindings/gpio/aspeed-gpio.h>
+ 
+ / {
+ 	model = "ASRock EPYCD8-2T BMC (QEMU only)";
+@@ -29,17 +30,17 @@
+ 		};
+ 	};
+ 
+-	/* Exercise host power control without taking over front-panel lines. */
+-	gpio-sim {
+-		compatible = "gpio-simulator";
+-
+-		bank0 {
+-			gpio-sim,label = "epycd8-host-sim";
+-			ngpios = <6>;
+-			gpio-line-names = "SIM_PSU_GOOD", "SIM_POWER_OUT",
+-					  "SIM_RESET_OUT", "SIM_POST_COMPLETE",
+-					  "SIM_POWER_BUTTON", "SIM_RESET_BUTTON";
+-		};
++	/* Own the pair muxes separately from their direction and data. */
++	epycd8-panel {
++		compatible = "asrock,epycd8-panel";
++		aspeed,scu = <&syscon>;
++		pinctrl-names = "buttons";
++		pinctrl-0 = <&pinctrl_gpid0_default &pinctrl_gpid2_default>;
++		panel-gpios = <&gpio ASPEED_GPIO(D, 0) GPIO_ACTIVE_LOW>,
++			      <&gpio ASPEED_GPIO(D, 1) GPIO_ACTIVE_LOW>,
++			      <&gpio ASPEED_GPIO(D, 2) GPIO_ACTIVE_LOW>,
++			      <&gpio ASPEED_GPIO(D, 3) GPIO_ACTIVE_LOW>;
++		power-good-gpios = <&gpio ASPEED_GPIO(AB, 1) GPIO_ACTIVE_HIGH>;
+ 	};
+ 
+ 	iio-hwmon {
+@@ -62,8 +63,11 @@
+ 	};
+ };
+ 
+-/* Keep unverified physical power and reset GPIOs unclaimed. */
++/* GPIO requests normally demux the panel and can drop bank pass-through.
++ * The controller below keeps exclusive pinctrl ownership of D0 through D3.
++ */
+ &gpio {
++	gpio-ranges = <&pinctrl 0 0 24>, <&pinctrl 28 28 204>;
+ 	status = "okay";
+ };
+ 
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -38,7 +38,7 @@
+ obj-$(CONFIG_GPIO_AMD_FCH)		+= gpio-amd-fch.o
+ obj-$(CONFIG_GPIO_AMDPT)		+= gpio-amdpt.o
+ obj-$(CONFIG_GPIO_ARIZONA)		+= gpio-arizona.o
+-obj-$(CONFIG_GPIO_ASPEED)		+= gpio-aspeed.o
++obj-$(CONFIG_GPIO_ASPEED)		+= gpio-aspeed.o gpio-epycd8-panel.o
+ obj-$(CONFIG_GPIO_ASPEED_SGPIO)		+= gpio-aspeed-sgpio.o
+ obj-$(CONFIG_GPIO_ATH79)		+= gpio-ath79.o
+ obj-$(CONFIG_GPIO_BCM_KONA)		+= gpio-bcm-kona.o
+--- /dev/null
++++ b/drivers/gpio/gpio-epycd8-panel.c
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* ASRock Rack EPYCD8, AST2500. The device owns both button pairs.
++ * Do not export normal outputs or replay physical button edges in software.
++ */
++#include <linux/gpio/consumer.h>
++#include <linux/gpio/driver.h>
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define STRAP		0x70
++#define STRAP_CLEAR	0x7c
++#define ROUTE		0x8c
++#define SD_SELECT	0x90
++#define GPID		BIT(21)
++#define PAIRS		GENMASK(9, 8)
++#define OTHER_PAIRS	GENMASK(11, 10)
++#define SD2		BIT(1)
++
++struct panel {
++	struct regmap *scu;
++	struct gpio_descs *lines;
++	struct gpio_desc *good;
++	struct mutex lock;
++	struct delayed_work release;
++	unsigned int output;
++	unsigned long deadline;
++	bool bank, force, fault, stopping;
++};
++
++static int check_mux(struct panel *p, unsigned int disconnected)
++{
++	unsigned int sd, bank, pairs;
++	int ret;
++
++	ret = regmap_read(p->scu, SD_SELECT, &sd);
++	if (!ret)
++		ret = regmap_read(p->scu, STRAP, &bank);
++	if (!ret)
++		ret = regmap_read(p->scu, ROUTE, &pairs);
++	if (ret)
++		return ret;
++	if ((sd & SD2) || !!(bank & GPID) != (p->bank && !disconnected) ||
++	    (pairs & PAIRS) != (PAIRS & ~disconnected))
++		return -EIO;
++	/* Never drop a global selection that other pairs still depend on. */
++	if (p->bank && (pairs & OTHER_PAIRS) != OTHER_PAIRS)
++		return -EBUSY;
++	return 0;
++}
++
++static int inputs(struct panel *p)
++{
++	for (int i = 0; i < 4; i++)
++		if (gpiod_get_direction(p->lines->desc[i]) != GPIO_LINE_DIRECTION_IN)
++			return -EBUSY;
++	return 0;
++}
++
++static int buttons_idle(struct panel *p)
++{
++	/* Both inputs are active low. Treat any read error as busy. */
++	return gpiod_get_value(p->lines->desc[0]) == 0 &&
++	       gpiod_get_value(p->lines->desc[2]) == 0 ? 0 : -EBUSY;
++}
++
++/* Never newly connect an asserted or unreadable input to the host.
++ * Already-routed buttons belong to the panel even if held at boot.
++ */
++static int can_route(struct panel *p)
++{
++	unsigned int pairs;
++	int ret = regmap_read(p->scu, ROUTE, &pairs);
++
++	if (ret)
++		return ret;
++	if (p->bank)
++		return (pairs & OTHER_PAIRS) == OTHER_PAIRS ? 0 : -EBUSY;
++	for (int i = 0; i < 2; i++)
++		if (!(pairs & BIT(8 + i)) && gpiod_get_value(p->lines->desc[2 * i]) != 0)
++			return -EBUSY;
++	return 0;
++}
++
++/* Called under lock. Always attempt every recovery step, even after an error. */
++static void restore(struct panel *p, bool driven)
++{
++	struct gpio_desc *out = p->lines->desc[p->output];
++	unsigned int bit = BIT(8 + p->output / 2);
++	int err = 0;
++
++	if (driven) {
++		err = gpiod_set_raw_value(out, 1);
++		err |= gpiod_direction_input(out);
++	}
++	err |= regmap_set_bits(p->scu, ROUTE, bit);
++	if (p->bank)
++		err |= regmap_set_bits(p->scu, STRAP, GPID);
++	err |= check_mux(p, 0);
++	err |= inputs(p);
++	if (err) {
++		p->fault = true;
++		pr_err("EPYCD8_PANEL release failed, refusing further requests\n");
++	}
++	p->output = 0;
++}
++
++static void release_work(struct work_struct *work)
++{
++	struct panel *p = container_of(to_delayed_work(work), struct panel, release);
++	unsigned long now, step;
++
++	guard(mutex)(&p->lock);
++	now = jiffies;
++	if (!p->stopping && p->force && time_before(now, p->deadline) &&
++	    gpiod_get_value(p->good) == 1) {
++		step = min_t(unsigned long, HZ, p->deadline - now);
++		if (queue_delayed_work(system_highpri_wq, &p->release, step))
++			return;
++	}
++	restore(p, true);
++}
++
++static ssize_t power_good_show(struct device *dev, struct device_attribute *attr,
++			       char *buf)
++{
++	struct panel *p = dev_get_drvdata(dev);
++	int good = gpiod_get_value(p->good);
++
++	return good < 0 ? good : sysfs_emit(buf, "%d\n", good);
++}
++static DEVICE_ATTR_RO(power_good);
++
++static ssize_t command_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct panel *p = dev_get_drvdata(dev);
++	bool on = sysfs_streq(buf, "on");
++	bool force = sysfs_streq(buf, "force-off");
++	bool reset = sysfs_streq(buf, "reset");
++	unsigned int bit = reset ? BIT(9) : BIT(8);
++	struct gpio_desc *out;
++	int ret;
++
++	if (memchr(buf, '\0', count) || (!on && !force && !reset && !sysfs_streq(buf, "soft-off")))
++		return -EINVAL;
++
++	guard(mutex)(&p->lock);
++	if (p->fault || p->stopping)
++		return -EIO;
++	if (p->output || inputs(p) || buttons_idle(p) || check_mux(p, 0))
++		return -EBUSY;
++	if (gpiod_get_value(p->good) != !on)
++		return -EAGAIN;
++
++	p->output = reset ? 3 : 1;
++	out = p->lines->desc[p->output];
++	ret = regmap_clear_bits(p->scu, ROUTE, bit);
++	if (!ret && p->bank)
++		ret = regmap_write(p->scu, STRAP_CLEAR, GPID);
++	if (!ret)
++		ret = check_mux(p, bit);
++	if (!ret)
++		ret = buttons_idle(p);
++	if (!ret && gpiod_get_value(p->good) != !on)
++		ret = -EAGAIN;
++	if (ret) {
++		restore(p, false);
++		return ret;
++	}
++
++	/* The ASPEED driver preloads the latch before enabling output. */
++	ret = gpiod_direction_output_raw(out, 0);
++	/* Repeat low after direction changes, as in the factory callback.
++	 * This also updates the pin in models that only apply writes to outputs.
++	 */
++	if (!ret)
++		ret = gpiod_set_raw_value(out, 0);
++	if (ret || gpiod_get_direction(out) != GPIO_LINE_DIRECTION_OUT) {
++		restore(p, true);
++		return ret ?: -EIO;
++	}
++
++	/* One second for the normal button. Force-off follows only the
++	 * factory D1 fallback, sampling AB1 at seconds 6, 7, 8 and 9.
++	 */
++	p->force = force;
++	p->deadline = jiffies + 10 * HZ;
++	if (!queue_delayed_work(system_highpri_wq, &p->release, (force ? 6 : 1) * HZ)) {
++		restore(p, true);
++		return -EIO;
++	}
++	return count;
++}
++static DEVICE_ATTR_WO(command);
++
++static struct attribute *panel_attrs[] = {
++	&dev_attr_command.attr,
++	&dev_attr_power_good.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(panel);
++
++static void panel_stop(struct platform_device *pdev)
++{
++	struct panel *p = platform_get_drvdata(pdev);
++
++	mutex_lock(&p->lock);
++	p->stopping = true;
++	mutex_unlock(&p->lock);
++	cancel_delayed_work_sync(&p->release);
++	guard(mutex)(&p->lock);
++	if (p->output)
++		restore(p, true);
++}
++
++static int panel_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct pinctrl *pins;
++	struct panel *p;
++	unsigned int sd, strap;
++	int ret;
++
++	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	mutex_init(&p->lock);
++	INIT_DELAYED_WORK(&p->release, release_work);
++	p->scu = syscon_regmap_lookup_by_phandle(dev->of_node, "aspeed,scu");
++	if (IS_ERR(p->scu))
++		return PTR_ERR(p->scu);
++	ret = regmap_read(p->scu, SD_SELECT, &sd);
++	if (!ret)
++		ret = regmap_read(p->scu, STRAP, &strap);
++	if (ret || (sd & SD2))
++		return ret ?: -EBUSY;
++	p->bank = strap & GPID;
++	p->lines = devm_gpiod_get_array(dev, "panel", GPIOD_ASIS);
++	if (IS_ERR(p->lines))
++		return dev_err_probe(dev, PTR_ERR(p->lines), "panel lines\n");
++	if (p->lines->ndescs != 4 || inputs(p))
++		return -EINVAL;
++	for (int i = 0; i < 4; i++)
++		if (!gpiod_is_active_low(p->lines->desc[i]) || gpiod_cansleep(p->lines->desc[i]))
++			return -EINVAL;
++	p->good = devm_gpiod_get(dev, "power-good", GPIOD_IN);
++	if (IS_ERR(p->good))
++		return dev_err_probe(dev, PTR_ERR(p->good), "AB1\n");
++	if (gpiod_is_active_low(p->good) || gpiod_cansleep(p->good))
++		return -EINVAL;
++	ret = can_route(p);
++	if (ret)
++		return dev_err_probe(dev, ret, "EPYCD8_PANEL unsafe initial route\n");
++	pins = devm_pinctrl_get_select(dev, "buttons");
++	if (IS_ERR(pins))
++		return dev_err_probe(dev, PTR_ERR(pins), "panel pinctrl\n");
++	ret = check_mux(p, 0);
++	if (ret)
++		return dev_err_probe(dev, ret, "unexpected panel mux\n");
++	platform_set_drvdata(pdev, p);
++	dev_info(dev, "EPYCD8_PANEL ready\n");
++	return 0;
++}
++
++static const struct of_device_id panel_of_match[] = {
++	{ .compatible = "asrock,epycd8-panel" },
++	{}
++};
++
++static struct platform_driver panel_driver = {
++	.probe = panel_probe,
++	.remove = panel_stop,
++	.shutdown = panel_stop,
++	.driver = {
++		.name = "epycd8-panel",
++		.of_match_table = panel_of_match,
++		.dev_groups = panel_groups,
++	},
++};
++builtin_platform_driver(panel_driver);

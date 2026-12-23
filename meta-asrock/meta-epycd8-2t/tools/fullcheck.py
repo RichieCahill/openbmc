@@ -11,6 +11,7 @@ import subprocess
 import time
 
 import fullpower
+import panelcheck
 
 
 SENSORS = '/redfish/v1/Chassis/EPYCD8_2T_QEMU/Sensors'
@@ -164,6 +165,7 @@ def sensors(client):
             'emulated_temperature_celsius': temp['Reading'], 'physical_cooling_tested': False}
 
 
-def verify(client, work, password):
+def verify(client, work, password, panel_stream=None):
     return {'dashboard': dashboard(client, password), 'sensors': sensors(client),
-            'host_power': fullpower.exercise_power(client, work)}
+            'host_power': (fullpower.exercise_power(client, work) if panel_stream is None
+                           else panelcheck.exercise(client, work, panel_stream))}

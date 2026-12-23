@@ -73,7 +73,7 @@ in a fresh directory using the instructions below. In the generated
 configuration replace `EPYCD8_NETWORK = "1"` with `EPYCD8_FULL = "1"`.
 This enables networking and selects the browser dashboard. The standard
 webui-vue recipe needs network access to install npm dependencies.
-Use a separate signing key for each profile. Both have the same machine
+Use a separate signing key for each profile. They share the same machine
 identifier. The signed `CompatibleName` distinguishes the full lab
 (`org.openbmc.EPYCD8.QEMU.Full.Static32V1`) from the limited network
 lab (`org.openbmc.EPYCD8.QEMU.Network.Static32V1`). Each new updater
@@ -177,7 +177,8 @@ SCU and GPIO direction at reset, U-Boot, kernel handoff and OpenBMC.
 It rejects SD2 selection, output ownership of D0–D3 and changes to the
 pass-through bits. The EVB starts with pass-through clear. This check
 cannot prove panel operation, exclude transients or validate output
-polarity. Physical drive and pass-through handoff remain unimplemented.
+polarity. The standard full lab retains its isolated gpio-sim feedback.
+The [panel lab](#panel-lab) exercises the actual controller interfaces.
 
 ### What the full checks cover
 
@@ -209,6 +210,87 @@ polarity. Physical drive and pass-through handoff remain unimplemented.
   The update tests repeat the runtime checks after reboot.
   SSH, remote IPMI, host KCS and a physical recovery procedure remain
   outside these tests. There is no automatic rollback.
+
+## Panel lab
+
+**Run only in a disposable AST2500 VM.** This build can drive physical
+pins if flashed. It uses a separate key and signed compatibility name
+`org.openbmc.EPYCD8.QEMU.Panel.Static32V1`. Keep the full lab for
+comparisons. Never install the panel image on a live board.
+
+Follow [the signed build procedure](#build-a-pair-of-signed-versions)
+in a separate directory with a fresh key. Replace the network setting
+in that procedure with these two lines.
+
+```bitbake
+EPYCD8_FULL = "1"
+EPYCD8_PANEL = "1"
+```
+
+With the same shell variables as the full lab, run
+
+```bash
+bash "$layer/recipes-kernel/linux/check-dtb.sh" --panel "$first/aspeed-bmc-asrock-epycd8-2t.dtb"
+python3 -B "$layer/tools/pincheck.py" "$first" --held D0
+python3 -B "$layer/tools/pincheck.py" "$first" --held D2
+python3 -B "$layer/tools/updatecheck.py" "$update" "$key" --profile panel
+python3 -B "$layer/tools/redfishcheck.py" "$first" "$key" --panel --eeprom valid --update "$update"
+python3 -B "$layer/recipes-kernel/linux/tests/test_handoff.py"
+python3 -B "$layer/recipes-phosphor/chassis/tests/test_panel.py"
+```
+
+The last two checks use a native C compiler and a C++20 compiler. They
+exercise the driver with injected I/O failures and the power service
+against private files. The VM test connects Redfish to x86-power-control
+and the [kernel driver](recipes-kernel/linux/linux-aspeed/0005-EPYCD8-front-panel-handoff.patch).
+It polls the emulated SCU and GPIO registers over a private QMP socket.
+Only the VM harness supplies D0, D2 and AB1. The harness checks short
+pulses, forced shutdown with and without host feedback, and HTTP 409
+with no pulse while the power button is held. It never infers reset completion from
+a pulse or fabricates POST feedback.
+
+### Button routing and timing
+
+The factory 02.20.00 power-on, soft-off and reset callbacks temporarily
+disconnect one pass-through pair, drive low for one second, write high,
+return to input and restore the route. The driver reserves D0–D3 and
+selects GPID0 and GPID2 at probe. The GPIO ranges deliberately exclude
+those four pads from automatic GPIO mux changes. The pinctrl state
+owns them while the GPIO descriptors control direction and data.
+
+At startup the driver checks each disconnected pair before connecting it.
+A held or unreadable button blocks probe and leaves the routes alone.
+The two `--held` boots check for this refusal and unchanged register
+snapshots. Releasing the button alone does not retry probe. Remote power
+requires a new probe or a BMC reboot with the buttons released.
+An already connected button keeps its route, even when held at boot.
+
+The driver preserves the initial bank-wide selection. If SCU70 bit 21
+is set, it requires individual routing for the other pairs before
+clearing that bit through SCU7C. With the bit clear, as on QEMU's EVB,
+only the selected SCU8C bit changes. The driver leaves D4–D7, unrelated
+pull-downs and AB3 alone. It does not copy the factory's bank-wide
+startup configuration or its unverified SMI-related shutdown request.
+
+| Request | Temporary output | Release policy |
+| --- | --- | --- |
+| Power on or graceful shutdown | D1 | One second |
+| Reset | D3 | One second |
+| Forced shutdown | D1 | Factory fallback only. Sample AB1 after six seconds, then every second through nine. Release by the ten-second timer even if AB1 stays high. |
+
+The driver refuses overlapping requests, a held input, inconsistent
+power-good or unexpected mux state. Kernel work releases the line
+independently of the requesting process. A cleanup error blocks later
+commands. This is a software timer. Kernel hangs, reset during a pulse
+and electrical faults can defeat it. The service samples AB1 every
+125 ms. An unresponsive host stays reported on. A power cycle waits
+12 seconds after power loss before requesting a restart.
+
+QEMU does not model the electrical path from the physical button to
+the host. Check actual input levels, external pulls, contention, reset
+behavior and pass-through before and during Linux startup on a
+recoverable bench system. A button pressed during a remote pulse may
+be missed while its route is disconnected.
 
 ## Offline profile
 

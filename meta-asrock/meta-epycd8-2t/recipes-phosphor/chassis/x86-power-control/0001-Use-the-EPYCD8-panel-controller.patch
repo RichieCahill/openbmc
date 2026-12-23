@@ -1,0 +1,567 @@
+From: EPYCD8 panel port <epycd8-2t@localhost>
+Subject: [PATCH] power-control: use the EPYCD8 kernel panel controller
+
+Keep the existing Redfish-facing host and chassis state machines. Submit
+commands before advancing their state and read the board's power-good
+signal independently. The kernel owns both button pairs and pulse timing.
+
+Upstream-Status: Inappropriate [EPYCD8 panel build only]
+---
+--- a/src/power_control.cpp
++++ b/src/power_control.cpp
+@@ -17,6 +17,9 @@
+ #include "power_control.hpp"
+ 
+ #include "config_parser.hpp"
++#include "epycd8-panel.hpp"
++
++#include <xyz/openbmc_project/Common/error.hpp>
+ 
+ #include <sys/sysinfo.h>
+ #include <systemd/sd-journal.h>
+@@ -160,8 +163,6 @@
+     dBusRetryTimers;
+ 
+ // GPIO Lines and Event Descriptors
+-static gpiod::line powerOKLine;
+-static boost::asio::posix::stream_descriptor powerOKEvent(io);
+ static gpiod::line sioPowerGoodLine;
+ static boost::asio::posix::stream_descriptor sioPowerGoodEvent(io);
+ static gpiod::line sioOnControlLine;
+@@ -450,6 +451,42 @@
+     handler(event);
+ }
+ 
++static std::chrono::steady_clock::time_point forceOffDeadline;
++
++// Only accepted kernel requests may advance the state machine. Keep
++// hardware ownership independent of the lifetime of this service.
++static bool submitPanelRequest(Event event, bool fromDbus = false)
++{
++    auto cmd = panel::command(powerState, event);
++    const int error = cmd.empty() ? EAGAIN : panel::submit(cmd);
++    if (error != 0)
++    {
++        if (fromDbus && (error == EBUSY || error == EAGAIN))
++        {
++            // bmcweb maps this specific D-Bus error to HTTP 409.
++            throw sdbusplus::error::xyz::openbmc_project::common::Unavailable{};
++        }
++        lg2::error("EPYCD8 panel rejected {EVENT}, errno {ERRNO}", "EVENT",
++                   getEventName(event), "ERRNO", error);
++        return false;
++    }
++    if (cmd == "force-off")
++    {
++        forceOffDeadline = std::chrono::steady_clock::now() +
++                           std::chrono::seconds(12);
++    }
++    sendPowerControlEvent(event);
++    return true;
++}
++
++static void requestPanelTransition(Event event)
++{
++    if (!submitPanelRequest(event, true))
++    {
++        throw std::invalid_argument("EPYCD8 panel transition rejected");
++    }
++}
++
+ static uint64_t getCurrentTimeMs()
+ {
+     return static_cast<uint64_t>(
+@@ -465,12 +502,12 @@
+         case PowerState::on:
+         case PowerState::gracefulTransitionToOff:
+         case PowerState::gracefulTransitionToCycleOff:
++        case PowerState::transitionToOff:
++        case PowerState::transitionToCycleOff:
+             return "xyz.openbmc_project.State.Host.HostState.Running";
+         case PowerState::waitForPowerOK:
+         case PowerState::waitForSIOPowerGood:
+         case PowerState::off:
+-        case PowerState::transitionToOff:
+-        case PowerState::transitionToCycleOff:
+         case PowerState::cycleOff:
+         case PowerState::checkForWarmReset:
+             return "xyz.openbmc_project.State.Host.HostState.Off";
+@@ -1048,7 +1085,10 @@
+     if (powerRestorePolicy ==
+         "xyz.openbmc_project.Control.Power.RestorePolicy.Policy.AlwaysOn")
+     {
+-        sendPowerControlEvent(Event::powerOnRequest);
++        if (!submitPanelRequest(Event::powerOnRequest))
++        {
++            return;
++        }
+         setRestartCauseProperty(getRestartCause(RestartCause::powerPolicyOn));
+     }
+     else if (powerRestorePolicy ==
+@@ -1057,7 +1097,10 @@
+         if (wasPowerDropped())
+         {
+             lg2::info("Power was dropped, restoring Host On state");
+-            sendPowerControlEvent(Event::powerOnRequest);
++            if (!submitPanelRequest(Event::powerOnRequest))
++            {
++                return;
++            }
+             setRestartCauseProperty(
+                 getRestartCause(RestartCause::powerPolicyRestore));
+         }
+@@ -1166,86 +1209,6 @@
+     return true;
+ }
+ 
+-static int setMaskedGPIOOutputForMs(gpiod::line& maskedGPIOLine,
+-                                    const std::string& name, bool value,
+-                                    const int durationMs)
+-{
+-    // Set the masked GPIO line to the specified value
+-    maskedGPIOLine.set_value(value);
+-    lg2::info("{GPIO_NAME} set to {GPIO_VALUE}", "GPIO_NAME", name,
+-              "GPIO_VALUE", value);
+-    gpioAssertTimer.expires_after(std::chrono::milliseconds(durationMs));
+-    gpioAssertTimer.async_wait(
+-        [maskedGPIOLine, value, name](const boost::system::error_code ec) {
+-            // Set the masked GPIO line back to the opposite value
+-            maskedGPIOLine.set_value(!value);
+-            lg2::info("{GPIO_NAME} released", "GPIO_NAME", name);
+-            if (ec)
+-            {
+-                // operation_aborted is expected if timer is canceled before
+-                // completion.
+-                if (ec != boost::asio::error::operation_aborted)
+-                {
+-                    lg2::error("{GPIO_NAME} async_wait failed: {ERROR_MSG}",
+-                               "GPIO_NAME", name, "ERROR_MSG", ec.message());
+-                }
+-            }
+-        });
+-    return 0;
+-}
+-
+-static int setGPIOOutputForMs(const ConfigData& config, bool value,
+-                              const int durationMs)
+-{
+-    // If the requested GPIO is masked, use the mask line to set the output
+-    if (powerButtonMask && config.lineName == powerOutConfig.lineName)
+-    {
+-        return setMaskedGPIOOutputForMs(powerButtonMask, config.lineName, value,
+-                                        durationMs);
+-    }
+-    if (resetButtonMask && config.lineName == resetOutConfig.lineName)
+-    {
+-        return setMaskedGPIOOutputForMs(resetButtonMask, config.lineName, value,
+-                                        durationMs);
+-    }
+-
+-    // No mask set, so request and set the GPIO normally
+-    gpiod::line gpioLine;
+-    if (!setGPIOOutput(config.lineName, value, gpioLine))
+-    {
+-        return -1;
+-    }
+-    const std::string name = config.lineName;
+-
+-    gpioAssertTimer.expires_after(std::chrono::milliseconds(durationMs));
+-    gpioAssertTimer.async_wait(
+-        [gpioLine, value, name](const boost::system::error_code ec) {
+-            // Set the GPIO line back to the opposite value
+-            gpioLine.set_value(!value);
+-            lg2::info("{GPIO_NAME} released", "GPIO_NAME", name);
+-            if (ec)
+-            {
+-                // operation_aborted is expected if timer is canceled before
+-                // completion.
+-                if (ec != boost::asio::error::operation_aborted)
+-                {
+-                    lg2::error("{GPIO_NAME} async_wait failed: {ERROR_MSG}",
+-                               "GPIO_NAME", name, "ERROR_MSG", ec.message());
+-                }
+-            }
+-        });
+-    return 0;
+-}
+-
+-static int assertGPIOForMs(const ConfigData& config, const int durationMs)
+-{
+-    return setGPIOOutputForMs(config, config.polarity, durationMs);
+-}
+-
+-static void powerOn()
+-{
+-    assertGPIOForMs(powerOutConfig, TimerMap["PowerPulseMs"]);
+-}
+ #ifdef CHASSIS_SYSTEM_RESET
+ static int slotPowerOn()
+ {
+@@ -1318,41 +1281,6 @@
+     });
+ }
+ #endif
+-static void gracefulPowerOff()
+-{
+-    assertGPIOForMs(powerOutConfig, TimerMap["PowerPulseMs"]);
+-}
+-
+-static void forcePowerOff()
+-{
+-    if (assertGPIOForMs(powerOutConfig, TimerMap["ForceOffPulseMs"]) < 0)
+-    {
+-        return;
+-    }
+-
+-    // If the force off timer expires, then the power-button override failed
+-    gpioAssertTimer.async_wait([](const boost::system::error_code ec) {
+-        if (ec)
+-        {
+-            // operation_aborted is expected if timer is canceled before
+-            // completion.
+-            if (ec != boost::asio::error::operation_aborted)
+-            {
+-                lg2::error("Force power off async_wait failed: {ERROR_MSG}",
+-                           "ERROR_MSG", ec.message());
+-            }
+-            return;
+-        }
+-
+-        lg2::error("Power-button override failed. Not sure what to do now.");
+-    });
+-}
+-
+-static void reset()
+-{
+-    assertGPIOForMs(resetOutConfig, TimerMap["ResetPulseMs"]);
+-}
+-
+ static void gracefulPowerOffTimerStart()
+ {
+     lg2::info("Graceful power-off timer started");
+@@ -1395,7 +1323,11 @@
+             return;
+         }
+         lg2::info("Power-cycle timer completed");
+-        sendPowerControlEvent(Event::powerCycleTimerExpired);
++        if (powerState == PowerState::cycleOff &&
++            !submitPanelRequest(Event::powerCycleTimerExpired))
++        {
++            setPowerState(PowerState::off);
++        }
+     });
+ }
+ 
+@@ -1669,28 +1601,23 @@
+             break;
+         case Event::powerOffRequest:
+             setPowerState(PowerState::transitionToOff);
+-            forcePowerOff();
+             break;
+         case Event::gracefulPowerOffRequest:
+             setPowerState(PowerState::gracefulTransitionToOff);
+             gracefulPowerOffTimerStart();
+-            gracefulPowerOff();
+             break;
+         case Event::powerCycleRequest:
+             setPowerState(PowerState::transitionToCycleOff);
+-            forcePowerOff();
+             break;
+         case Event::gracefulPowerCycleRequest:
+             setPowerState(PowerState::gracefulTransitionToCycleOff);
+             gracefulPowerOffTimerStart();
+-            gracefulPowerOff();
+             break;
+         case Event::resetButtonPressed:
+             setPowerState(PowerState::checkForWarmReset);
+             warmResetCheckTimerStart();
+             break;
+         case Event::resetRequest:
+-            reset();
+             break;
+         default:
+             lg2::info("No action taken.");
+@@ -1784,7 +1711,6 @@
+         case Event::powerOnRequest:
+             powerOKWatchdogTimerStart();
+             setPowerState(PowerState::waitForPowerOK);
+-            powerOn();
+             break;
+         default:
+             lg2::info("No action taken.");
+@@ -1823,17 +1749,14 @@
+         case Event::powerOffRequest:
+             gracefulPowerOffTimer.cancel();
+             setPowerState(PowerState::transitionToOff);
+-            forcePowerOff();
+             break;
+         case Event::powerCycleRequest:
+             gracefulPowerOffTimer.cancel();
+             setPowerState(PowerState::transitionToCycleOff);
+-            forcePowerOff();
+             break;
+         case Event::resetRequest:
+             gracefulPowerOffTimer.cancel();
+             setPowerState(PowerState::on);
+-            reset();
+             break;
+         default:
+             lg2::info("No action taken.");
+@@ -1873,7 +1796,6 @@
+         case Event::powerCycleTimerExpired:
+             powerOKWatchdogTimerStart();
+             setPowerState(PowerState::waitForPowerOK);
+-            powerOn();
+             break;
+         default:
+             lg2::info("No action taken.");
+@@ -1914,17 +1836,14 @@
+         case Event::powerOffRequest:
+             gracefulPowerOffTimer.cancel();
+             setPowerState(PowerState::transitionToOff);
+-            forcePowerOff();
+             break;
+         case Event::powerCycleRequest:
+             gracefulPowerOffTimer.cancel();
+             setPowerState(PowerState::transitionToCycleOff);
+-            forcePowerOff();
+             break;
+         case Event::resetRequest:
+             gracefulPowerOffTimer.cancel();
+             setPowerState(PowerState::on);
+-            reset();
+             break;
+         default:
+             lg2::info("No action taken.");
+@@ -1956,12 +1875,34 @@
+     }
+ }
+ 
+-static void powerOKHandler(bool state)
+-{
+-    Event powerControlEvent = (state == powerOkConfig.polarity)
+-                                  ? Event::powerOKAssert
+-                                  : Event::powerOKDeAssert;
+-    sendPowerControlEvent(powerControlEvent);
++static void pollPanel(bool previous)
++{
++    static boost::asio::steady_timer pollTimer(io);
++    pollTimer.expires_after(std::chrono::milliseconds(125));
++    pollTimer.async_wait([previous](const boost::system::error_code& ec) {
++        const auto good = panel::powerGood();
++        if (ec || !good)
++        {
++            // Withdraw the D-Bus service and let systemd retry. A failed
++            // read must never be interpreted as a powered-off host.
++            lg2::error("EPYCD8 panel power-good feedback unavailable");
++            io.stop();
++            return;
++        }
++        if (*good != previous)
++        {
++            sendPowerControlEvent(*good ? Event::powerOKAssert
++                                        : Event::powerOKDeAssert);
++        }
++        else if (*good && (powerState == PowerState::transitionToOff ||
++                           powerState == PowerState::transitionToCycleOff) &&
++                 std::chrono::steady_clock::now() >= forceOffDeadline)
++        {
++            lg2::error("EPYCD8 power-good remained asserted after force-off");
++            setPowerState(PowerState::on);
++        }
++        pollPanel(*good);
++    });
+ }
+ 
+ static void sioPowerGoodHandler(bool state)
+@@ -2466,6 +2407,17 @@
+                          eventConfigMap) == -1)
+     {
+         lg2::error("Host{NODE}: Error in Parsing...", "NODE", node);
++        return -1;
++    }
++    // Fail closed if any generic GPIO or D-Bus signal configuration was
++    // accidentally paired with the board-specific controller.
++    for (const auto& [name, signal] : powerSignalMap)
++    {
++        if (!signal->name.empty())
++        {
++            lg2::error("Unexpected EPYCD8 panel signal {NAME}", "NAME", name);
++            return -1;
++        }
+     }
+     /* Currently for single host based systems additional busname is added
+     with "0" at the end of the name ex : xyz.openbmc_project.State.Host0.
+@@ -2506,23 +2458,10 @@
+         lg2::info("SIO control GPIOs not defined, disable SIO support.");
+     }
+ 
+-    // Request power OK GPIO events
+-    if (powerOkConfig.type == ConfigType::GPIO)
+-    {
+-        if (!requestGPIOEvents(powerOkConfig.lineName, powerOKHandler,
+-                               powerOKLine, powerOKEvent))
+-        {
+-            return -1;
+-        }
+-    }
+-    else if (powerOkConfig.type == ConfigType::DBUS)
+-    {
+-        static sdbusplus::match powerOkEventMonitor =
+-            power_control::dbusGPIOMatcher(powerOkConfig, powerOKHandler);
+-    }
+-    else
+-    {
+-        lg2::error("PowerOk name should be configured from json config file");
++    const auto initialPower = panel::powerGood();
++    if (!initialPower)
++    {
++        lg2::error("Cannot read EPYCD8 panel power-good");
+         return -1;
+     }
+ 
+@@ -2701,59 +2640,11 @@
+                       nmiOutLine);
+     }
+ 
+-    // Initialize POWER_OUT and RESET_OUT GPIO.
+-    gpiod::line line;
+-    if (!powerOutConfig.lineName.empty())
+-    {
+-        if (!setGPIOOutput(powerOutConfig.lineName, !powerOutConfig.polarity,
+-                           line))
+-        {
+-            return -1;
+-        }
+-    }
+-    else
+-    {
+-        lg2::error("powerOut name should be configured from json config file");
+-        return -1;
+-    }
+-
+-    if (!resetOutConfig.lineName.empty())
+-    {
+-        if (!setGPIOOutput(resetOutConfig.lineName, !resetOutConfig.polarity,
+-                           line))
+-        {
+-            return -1;
+-        }
+-    }
+-    else
+-    {
+-        lg2::error("ResetOut name should be configured from json config file");
+-        return -1;
+-    }
+-    // Release line
+-    line.reset();
+-
+-    // Initialize the power state and operating system state
+-    powerState = PowerState::off;
++    // The kernel owns both button pairs, even during BMC service restarts.
++    powerState = *initialPower ? PowerState::on : PowerState::off;
+     operatingSystemState = OperatingSystemStateStage::Inactive;
+-    // Check power good
+-
+-    if (powerOkConfig.type == ConfigType::GPIO)
+-    {
+-        if (powerOKLine.get_value() > 0 ||
+-            (sioEnabled &&
+-             (sioPowerGoodLine.get_value() == sioPwrGoodConfig.polarity)))
+-        {
+-            powerState = PowerState::on;
+-        }
+-    }
+-    else
+-    {
+-        if (getProperty(powerOkConfig))
+-        {
+-            powerState = PowerState::on;
+-        }
+-    }
++    pollPanel(*initialPower);
++
+     // Check if we need to start the Power Restore policy
+     if (powerState != PowerState::on)
+     {
+@@ -2784,7 +2675,7 @@
+                 // if power button is masked, ignore this
+                 if (!powerButtonMask)
+                 {
+-                    sendPowerControlEvent(Event::gracefulPowerOffRequest);
++                    requestPanelTransition(Event::gracefulPowerOffRequest);
+                     addRestartCause(RestartCause::command);
+                 }
+                 else
+@@ -2800,7 +2691,7 @@
+                 // if power button is masked, ignore this
+                 if (!powerButtonMask)
+                 {
+-                    sendPowerControlEvent(Event::powerOnRequest);
++                    requestPanelTransition(Event::powerOnRequest);
+                     addRestartCause(RestartCause::command);
+                 }
+                 else
+@@ -2816,7 +2707,7 @@
+                 // if power button is masked, ignore this
+                 if (!powerButtonMask)
+                 {
+-                    sendPowerControlEvent(Event::powerCycleRequest);
++                    requestPanelTransition(Event::powerCycleRequest);
+                     addRestartCause(RestartCause::command);
+                 }
+                 else
+@@ -2833,7 +2724,7 @@
+                 // if reset button is masked, ignore this
+                 if (!resetButtonMask)
+                 {
+-                    sendPowerControlEvent(Event::gracefulPowerCycleRequest);
++                    requestPanelTransition(Event::gracefulPowerCycleRequest);
+                     addRestartCause(RestartCause::command);
+                 }
+                 else
+@@ -2850,7 +2741,7 @@
+                 // if reset button is masked, ignore this
+                 if (!resetButtonMask)
+                 {
+-                    sendPowerControlEvent(Event::resetRequest);
++                    requestPanelTransition(Event::resetRequest);
+                     addRestartCause(RestartCause::command);
+                 }
+                 else
+@@ -2896,7 +2787,7 @@
+                 // if power button is masked, ignore this
+                 if (!powerButtonMask)
+                 {
+-                    sendPowerControlEvent(Event::powerOffRequest);
++                    requestPanelTransition(Event::powerOffRequest);
+                     addRestartCause(RestartCause::command);
+                 }
+                 else
+@@ -2912,7 +2803,7 @@
+                 // if power button is masked, ignore this
+                 if (!powerButtonMask)
+                 {
+-                    sendPowerControlEvent(Event::powerOnRequest);
++                    requestPanelTransition(Event::powerOnRequest);
+                     addRestartCause(RestartCause::command);
+                 }
+                 else
+@@ -2928,7 +2819,7 @@
+                 // if power button is masked, ignore this
+                 if (!powerButtonMask)
+                 {
+-                    sendPowerControlEvent(Event::powerCycleRequest);
++                    requestPanelTransition(Event::powerCycleRequest);
+                     addRestartCause(RestartCause::command);
+                 }
+                 else
+@@ -3325,6 +3216,5 @@
+     }
+ 
+     io.run();
+-
+-    return 0;
+-}
++    return 1; // The panel feedback loop must run for the service lifetime.
++}

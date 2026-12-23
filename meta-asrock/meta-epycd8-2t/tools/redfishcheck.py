@@ -2,6 +2,7 @@
 """Exercise HTTPS management and a signed upgrade on a disposable AST2500 VM."""
 import argparse
 import base64
+from contextlib import ExitStack
 import hashlib
 import http.client
 import io
@@ -22,6 +23,7 @@ import ethernet
 import ethernet_static
 import fullcheck
 import labidentity
+import panelcheck
 import sizecheck
 import updatecheck
 
@@ -92,14 +94,18 @@ def provision(deploy, work, password, eeprom=None, static_ip=False):
     return mac
 
 
-def start(work, port):
+def start(work, port, qmp_fd=None):
+    monitor = [] if qmp_fd is None else [
+        '-S', '-chardev', f'socket,id=panel,fd={qmp_fd}',
+        '-mon', 'chardev=panel,mode=control']
     return subprocess.Popen([
         'qemu-system-arm', '-M', 'ast2500-evb,fmc-model=mx25l25635e',
         '-m', '256M', '-accel', 'tcg', '-display', 'none', '-no-user-config',
         '-monitor', 'none', '-serial', 'file:serial.log',
-        *ethernet.qemu_args(work),
+        *monitor, *ethernet.qemu_args(work),
         '-nic', f'user,restrict=on,ipv6=off,hostfwd=tcp:{HOST}:{port}-:443',
-        '-drive', 'file=flash,format=raw,if=mtd'], cwd=work)
+        '-drive', 'file=flash,format=raw,if=mtd'], cwd=work,
+        pass_fds=() if qmp_fd is None else (qmp_fd,))
 
 
 class Client:
@@ -250,7 +256,7 @@ def check_actions(log, actions):
 
 
 def exercise(client, work, vm, version, service, target, reject, profile_test, mac,
-             eeprom=None, static_ip=False):
+             eeprom=None, static_ip=False, panel_stream=None):
     new_version, archive = target
     before = (work / 'flash').read_bytes()
     rejecting = reject or profile_test
@@ -268,6 +274,8 @@ def exercise(client, work, vm, version, service, target, reject, profile_test, m
     if status not in (200, 202, 204):
         raise RuntimeError(f'BMC restart returned HTTP {status}')
     expected = version if rejecting else new_version
+    if panel_stream is not None:
+        panelcheck.reseed(vm, work, panel_stream)
     log = wait_boot(vm, work, client, expected, reboot=True)
     ethernet.verify(log, eeprom, mac)
     inspect_manager(client, expected, mac, static_ip)
@@ -305,14 +313,16 @@ def serve(work, port, password, full=False):
 
 
 def run(deploy, key, update=None, reject=False, interactive=False, full=False,
-        profile_test=False, save_login=None, login=None, *, eeprom=None, static_ip=False):
-    profile = 'full' if full else 'network'
+        profile_test=False, save_login=None, login=None, *, eeprom=None, static_ip=False,
+        panel=False):
+    full = full or panel
+    profile = 'panel' if panel else ('full' if full else 'network')
     version, original = read_bundle(deploy / TAR, key, profile)
     other = 'network' if full else 'full'
     target = read_bundle(update, key, other if profile_test else profile) if update else None
     binding = hashlib.sha256(original).hexdigest()
     password = labidentity.load(login, binding) if login else secrets.token_urlsafe(18)
-    with tempfile.TemporaryDirectory(prefix='epycd8-redfish-') as folder:
+    with tempfile.TemporaryDirectory(prefix='epycd8-redfish-') as folder, ExitStack() as stack:
         work = Path(folder)
         mac = provision(deploy, work, password, eeprom, static_ip)
         compare_partitions((work / 'flash').read_bytes(), original)
@@ -327,8 +337,22 @@ def run(deploy, key, update=None, reject=False, interactive=False, full=False,
             listener.bind((HOST, 0))
             port = listener.getsockname()[1]
         client = Client(work, port, password)
-        vm = start(work, port)
+        stream = None
+        if panel:
+            ctl, guest = socket.socketpair()
+            stack.enter_context(ctl)
+            ctl.settimeout(10)
+            stream = stack.enter_context(ctl.makefile('rwb', buffering=0))
+            with guest:
+                vm = start(work, port, guest.fileno())
+        else:
+            vm = start(work, port)
         try:
+            if panel:
+                json.loads(stream.readline())['QMP']
+                bootcheck.qmp(stream, 'qmp_capabilities')
+                panelcheck.inputs(stream)
+                bootcheck.qmp(stream, 'cont')
             log = wait_boot(vm, work, client, version)
             ethernet.verify(log, eeprom, mac)
             service = inspect_manager(client, version, mac, static_ip)
@@ -342,15 +366,15 @@ def run(deploy, key, update=None, reject=False, interactive=False, full=False,
                                       'mac_source': 'EEPROM' if eeprom == 'valid' else 'lab overlay',
                                       'phy_delays_preserved': True}
             if full:
-                result['full'] = fullcheck.verify(client, work, password)
+                result['full'] = fullcheck.verify(client, work, password, stream)
             if target:
                 result.update(exercise(client, work, vm, version, service, target, reject,
-                                       profile_test, mac, eeprom, static_ip))
+                                       profile_test, mac, eeprom, static_ip, stream))
                 result['management_mac_preserved'] = True
                 if reject or profile_test:
                     compare_partitions((work / 'flash').read_bytes(), original)
                 if full:
-                    result['full_after_reboot'] = fullcheck.verify(client, work, password)
+                    result['full_after_reboot'] = fullcheck.verify(client, work, password, stream)
             if save_login:
                 labidentity.save(save_login, password, binding)
                 result['saved_lab_login'] = True
@@ -383,8 +407,11 @@ if __name__ == '__main__':
     identity = parser.add_mutually_exclusive_group()
     identity.add_argument('--save-login', type=Path, help='save VM password to a new owner-only file')
     identity.add_argument('--login', type=Path, help='restore a saved VM login for this signed base')
-    parser.add_argument('--full', action='store_true',
-                        help='check dashboard, KVM, sensors and simulated host power on the full VM')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--panel', action='store_true',
+                      help='test the separate AST2500 panel VM with QMP button and power-good inputs')
+    mode.add_argument('--full', action='store_true',
+                      help='check dashboard, KVM, sensors and simulated host power on the full VM')
     parser.add_argument('--serve', action='store_true', help='keep the loopback VM running until Ctrl-C')
     parser.add_argument('--eeprom', choices=ethernet.CASES, help='test the dedicated MAC and PHY at boot')
     parser.add_argument('--static-ip', action='store_true',
@@ -394,4 +421,4 @@ if __name__ == '__main__':
         parser.error('rejection tests require --update')
     print(json.dumps(run(args.deploy, args.trusted_key, args.update, args.reject_test,
                          args.serve, args.full, args.profile_test, args.save_login, args.login,
-                         eeprom=args.eeprom, static_ip=args.static_ip), indent=2))
+                         eeprom=args.eeprom, static_ip=args.static_ip, panel=args.panel), indent=2))

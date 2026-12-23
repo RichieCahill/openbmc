@@ -36,16 +36,24 @@ def check_sample(stage, current, reset):
         raise RuntimeError(f'{stage}: front-panel pass-through selection changed')
 
 
-def inspect(vm, stream, console):
+def inspect(vm, stream, console, held=None):
     json.loads(stream.readline())['QMP']
     bootcheck.qmp(stream, 'qmp_capabilities')
     reset = sample(stream)
     check_sample('reset', reset, reset)
     samples = {'reset': reset}
+    final = ('openbmc', b'EPYCD8_OPENBMC_LAB')
+    if held:
+        if reset['bank_d_passthrough'] or reset['pair_select_d0_d2']:
+            raise RuntimeError('Need disconnected pairs at reset to test the startup guard')
+        for line in ('D0', 'D2'):
+            bootcheck.qmp(stream, 'qom-set', path='/machine/soc/gpio',
+                          property='gpio' + line, value=line != held)
+        final = ('panel_refused', b'EPYCD8_PANEL unsafe initial route')
     bootcheck.qmp(stream, 'cont')
     for stage, marker in [('u_boot', b'Hit any key to stop autoboot'),
                           ('kernel_handoff', b'Starting kernel'),
-                          ('openbmc', b'EPYCD8_OPENBMC_LAB')]:
+                          final]:
         deadline = time.monotonic() + 180
         while True:
             log = console.read_bytes() if console.exists() else b''
@@ -58,11 +66,15 @@ def inspect(vm, stream, console):
             time.sleep(0.05)
         current = sample(stream)
         check_sample(stage, current, reset)
+        if held:
+            levels = (read32(stream, 0x1e780000) >> 24) & 5
+            if levels != (4 if held == 'D0' else 1) or b'EPYCD8_PANEL ready' in log:
+                raise RuntimeError(f'{stage}: expected a held {held} and no panel takeover')
         samples[stage] = current
     return samples
 
 
-def run(deploy):
+def run(deploy, held=None):
     report = bootcheck.check_deploy(deploy)
     raw = (deploy / 'image-bmc').read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
@@ -83,7 +95,7 @@ def run(deploy):
             try:
                 ctl.settimeout(10)
                 with ctl.makefile('rwb', buffering=0) as stream:
-                    samples = inspect(vm, stream, work / 'serial.log')
+                    samples = inspect(vm, stream, work / 'serial.log', held)
             finally:
                 vm.terminate()
                 try:
@@ -92,10 +104,14 @@ def run(deploy):
                     vm.kill()
                     vm.wait()
     return {'image_sha256': digest, 'samples': samples, 'physical_buttons_tested': False,
-            'scope': 'QEMU register snapshots only. No button press or pass-through test.'}
+            'held_at_reset': held,
+            'scope': 'QEMU register snapshots only. No electrical pass-through test.'}
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('deploy', type=Path)
-    print(json.dumps(run(parser.parse_args().deploy), indent=2))
+    parser.add_argument('--held', choices=['D0', 'D2'],
+                        help='Require the panel lab to refuse a held input at boot')
+    args = parser.parse_args()
+    print(json.dumps(run(args.deploy, args.held), indent=2))

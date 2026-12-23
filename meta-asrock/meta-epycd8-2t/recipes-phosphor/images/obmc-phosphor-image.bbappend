@@ -22,6 +22,9 @@ EPYCD8_USERS = "usermod -p '!' root; useradd -M -s /sbin/nologin -G priv-admin,r
 EXTRA_USERS_PARAMS:append:epycd8-2t = "${@' ' + d.getVar('EPYCD8_USERS') if d.getVar('EPYCD8_NETWORK') == '1' else ''}"
 
 python __anonymous() {
+    if (d.getVar("MACHINE") == "epycd8-2t" and d.getVar("EPYCD8_PANEL") == "1"
+            and d.getVar("EPYCD8_FULL") != "1"):
+        bb.fatal("EPYCD8_PANEL requires EPYCD8_FULL")
     if (d.getVar('MACHINE') == 'epycd8-2t' and d.getVar('EPYCD8_FULL') == '1'
             and d.getVar('EPYCD8_NETWORK') != '1'):
         bb.fatal('EPYCD8_FULL requires EPYCD8_NETWORK for login and updates')
