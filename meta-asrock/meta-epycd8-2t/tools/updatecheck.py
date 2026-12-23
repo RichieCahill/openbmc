@@ -112,10 +112,12 @@ def check(archive: Path, trusted_key: Path, expected_profile=None) -> dict:
     profile = next((p for p, name in PROFILES.items() if fields.get('CompatibleName') == name), None)
     if profile is None or (expected_profile is not None and profile != expected_profile):
         raise ValueError('Missing or incompatible EPYCD8 update profile')
+    result = {'version': fields['version'], 'machine': fields['MachineName'], 'profile': profile,
+              'size_bytes': len(raw), 'sha256': sha256(raw).hexdigest()}
     if profile == 'hardware':
         release(fields['version'])
-    return {'version': fields['version'], 'machine': fields['MachineName'], 'profile': profile,
-            'size_bytes': len(raw), 'sha256': sha256(raw).hexdigest()}
+        result['uboot_sha256'] = sha256(files['image-u-boot']).hexdigest()
+    return result
 
 
 if __name__ == '__main__':

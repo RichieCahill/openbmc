@@ -1,7 +1,8 @@
 From: EPYCD8-2T hardware bring-up <epycd8-2t@localhost>
 Subject: [PATCH] gpio: guard EPYCD8 panel transitions and cooling readiness
 
-Require stable power-good and a fresh cooling lease for new starts.
+Bind each cooling permission to the measured state and AB1 edge count.
+Consume it before actuation. Lock remote starts during a host-off update.
 Recheck the button before restoring pass-through and defer connection
 while held, with both outputs released. Retry routing only, never a pulse.
 
@@ -9,28 +10,33 @@ Upstream-Status: Inappropriate [EPYCD8 hardware bring-up]
 ---
 --- a/drivers/gpio/gpio-epycd8-panel.c
 +++ b/drivers/gpio/gpio-epycd8-panel.c
-@@ -2,7 +2,9 @@
+@@ -2,7 +2,11 @@
  /* ASRock Rack EPYCD8, AST2500. The device owns both button pairs.
   * Do not export normal outputs or replay physical button edges in software.
   */
++#include <linux/atomic.h>
 +#include <linux/delay.h>
++#include <linux/interrupt.h>
  #include <linux/gpio/consumer.h>
 +#include <linux/ktime.h>
  #include <linux/gpio/driver.h>
  #include <linux/mfd/syscon.h>
  #include <linux/module.h>
-@@ -23,6 +25,10 @@
+@@ -23,6 +27,13 @@
  #define SD2		BIT(1)
  
  struct panel {
 +	struct pinctrl *pins;
 +	struct pinctrl_state *buttons;
++	atomic_t epoch;
++	unsigned int cooling_epoch;
 +	u64 cooling_until;
++	bool cooling_running, updating;
 +	bool starting, waiting;
  	struct regmap *scu;
  	struct gpio_descs *lines;
  	struct gpio_desc *good;
-@@ -62,6 +68,32 @@
+@@ -62,6 +73,32 @@
  	return 0;
  }
  
@@ -63,7 +69,7 @@ Upstream-Status: Inappropriate [EPYCD8 hardware bring-up]
  static int buttons_idle(struct panel *p)
  {
  	/* Both inputs are active low. Treat any read error as busy. */
-@@ -82,32 +114,77 @@
+@@ -82,32 +119,77 @@
  	if (p->bank)
  		return (pairs & OTHER_PAIRS) == OTHER_PAIRS ? 0 : -EBUSY;
  	for (int i = 0; i < 2; i++)
@@ -149,7 +155,7 @@ Upstream-Status: Inappropriate [EPYCD8 hardware bring-up]
  }
  
  static void release_work(struct work_struct *work)
-@@ -116,13 +193,20 @@
+@@ -116,13 +198,20 @@
  	unsigned long now, step;
  
  	guard(mutex)(&p->lock);
@@ -173,7 +179,7 @@ Upstream-Status: Inappropriate [EPYCD8 hardware bring-up]
  	restore(p, true);
  }
  
-@@ -130,32 +214,56 @@
+@@ -130,32 +219,128 @@
  			       char *buf)
  {
  	struct panel *p = dev_get_drvdata(dev);
@@ -183,27 +189,99 @@ Upstream-Status: Inappropriate [EPYCD8 hardware bring-up]
  	return good < 0 ? good : sysfs_emit(buf, "%d\n", good);
  }
  static DEVICE_ATTR_RO(power_good);
- 
-+/* A write from the independent cooling monitor expires even if its
-+ * process hangs. Use boottime so a 32-bit jiffies wrap cannot revive it.
++
++/* Invalidate even a short off/on excursion between supervisor polls.
++ * The IRQ never takes the command mutex or drives a line.
++ */
++static irqreturn_t power_edge(int irq, void *data)
++{
++	struct panel *p = data;
++
++	atomic_inc(&p->epoch);
++	return IRQ_HANDLED;
++}
++
++static ssize_t power_epoch_show(struct device *dev, struct device_attribute *attr,
++				char *buf)
++{
++	struct panel *p = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", (unsigned int)atomic_read(&p->epoch));
++}
++static DEVICE_ATTR_RO(power_epoch);
++
++/* Accept exactly the power state and epoch seen on both sides of the
++ * sensor sample. An old or malformed write must also revoke permission.
 + */
 +static ssize_t cooling_ready_store(struct device *dev, struct device_attribute *attr,
 +				   const char *buf, size_t count)
 +{
 +	struct panel *p = dev_get_drvdata(dev);
++	char expected[32];
++	unsigned int epoch;
++	bool running;
 +
 +	guard(mutex)(&p->lock);
 +	p->cooling_until = 0;
-+	if (memchr(buf, '\0', count) || (!sysfs_streq(buf, "1") && !sysfs_streq(buf, "0")))
++	if (memchr(buf, '\0', count))
 +		return -EINVAL;
 +	if (p->stopping)
 +		return -EIO;
-+	if (buf[0] == '1')
-+		p->cooling_until = ktime_get_boottime_ns() + 4ULL * NSEC_PER_SEC;
++	if (sysfs_streq(buf, "0"))
++		return count;
++	if (p->updating || p->output || p->waiting || p->fault)
++		return -EBUSY;
++	epoch = atomic_read(&p->epoch);
++	running = !strncmp(buf, "running ", 8);
++	snprintf(expected, sizeof(expected), "%s %u", running ? "running" : "standby", epoch);
++	if (!sysfs_streq(buf, expected))
++		return -EINVAL;
++	if (stable_level(p->good, false) != running || atomic_read(&p->epoch) != epoch)
++		return -EAGAIN;
++	p->cooling_running = running;
++	p->cooling_epoch = epoch;
++	p->cooling_until = ktime_get_boottime_ns() + 4ULL * NSEC_PER_SEC;
 +	return count;
 +}
 +static DEVICE_ATTR_WO(cooling_ready);
 +
++static bool cooling_ready(struct panel *p, bool running)
++{
++	return !p->updating && running == p->cooling_running &&
++	       atomic_read(&p->epoch) == p->cooling_epoch &&
++	       ktime_get_boottime_ns() < p->cooling_until;
++}
++
++/* Serialize update activation with all remote pulses. The initramfs
++ * writes 1 again before flashing. Always redo the physical checks.
++ */
++static ssize_t update_lock_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct panel *p = dev_get_drvdata(dev);
++	unsigned int epoch;
++
++	guard(mutex)(&p->lock);
++	if (memchr(buf, '\0', count) || (!sysfs_streq(buf, "1") && !sysfs_streq(buf, "0")))
++		return -EINVAL;
++	if (p->stopping)
++		return -EIO;
++	if (buf[0] == '1') {
++		epoch = atomic_read(&p->epoch);
++		if (p->fault || p->waiting || p->output || inputs(p) ||
++		    buttons_idle(p) || check_mux(p, 0))
++			return -EBUSY;
++		if (stable_level(p->good, false) != 0 || buttons_idle(p) ||
++		    atomic_read(&p->epoch) != epoch)
++			return -EAGAIN;
++	}
++	p->updating = buf[0] == '1';
++	p->cooling_until = 0;
++	atomic_inc(&p->epoch);
++	return count;
++}
++static DEVICE_ATTR_WO(update_lock);
+ 
  static ssize_t command_store(struct device *dev, struct device_attribute *attr,
  			     const char *buf, size_t count)
  {
@@ -231,29 +309,42 @@ Upstream-Status: Inappropriate [EPYCD8 hardware bring-up]
 -	if (gpiod_get_value(p->good) != !on)
 +	if (stable_level(p->good, false) != !on || buttons_idle(p))
 +		return -EAGAIN;
-+	if ((on || cycle) && ktime_get_boottime_ns() >= p->cooling_until)
++	if ((on || cycle) && !cooling_ready(p, cycle))
  		return -EAGAIN;
  
  	p->output = reset ? 3 : 1;
-@@ -167,7 +275,8 @@
+@@ -167,13 +352,19 @@
  		ret = check_mux(p, bit);
  	if (!ret)
  		ret = buttons_idle(p);
 -	if (!ret && gpiod_get_value(p->good) != !on)
 +	if (!ret && (gpiod_get_value(p->good) != !on ||
-+		     ((on || cycle) && ktime_get_boottime_ns() >= p->cooling_until)))
++		     ((on || cycle) && !cooling_ready(p, cycle))))
  		ret = -EAGAIN;
  	if (ret) {
  		restore(p, false);
-@@ -201,6 +310,7 @@
+ 		return ret;
+ 	}
+ 
++	/* Consume permission before driving a line. A sample that overlapped
++	 * this command cannot renew it, even if AB1 has yet to change.
++	 */
++	p->cooling_until = 0;
++	atomic_inc(&p->epoch);
+ 	/* The ASPEED driver preloads the latch before enabling output. */
+ 	ret = gpiod_direction_output_raw(out, 0);
+ 	/* Repeat low after direction changes, as in the factory callback.
+@@ -201,6 +392,9 @@
  
  static struct attribute *panel_attrs[] = {
  	&dev_attr_command.attr,
 +	&dev_attr_cooling_ready.attr,
++	&dev_attr_power_epoch.attr,
++	&dev_attr_update_lock.attr,
  	&dev_attr_power_good.attr,
  	NULL,
  };
-@@ -215,14 +325,23 @@
+@@ -215,14 +409,23 @@
  	mutex_unlock(&p->lock);
  	cancel_delayed_work_sync(&p->release);
  	guard(mutex)(&p->lock);
@@ -279,17 +370,23 @@ Upstream-Status: Inappropriate [EPYCD8 hardware bring-up]
  	struct panel *p;
  	unsigned int sd, strap;
  	int ret;
-@@ -254,18 +373,20 @@
+@@ -254,18 +457,27 @@
  		return dev_err_probe(dev, PTR_ERR(p->good), "AB1\n");
  	if (gpiod_is_active_low(p->good) || gpiod_cansleep(p->good))
  		return -EINVAL;
 -	ret = can_route(p);
--	if (ret)
++	ret = gpiod_to_irq(p->good);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "AB1 interrupt\n");
++	ret = devm_request_irq(dev, ret, power_edge, IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING,
++			       dev_name(dev), p);
+ 	if (ret)
 -		return dev_err_probe(dev, ret, "EPYCD8_PANEL unsafe initial route\n");
 -	pins = devm_pinctrl_get_select(dev, "buttons");
 -	if (IS_ERR(pins))
 -		return dev_err_probe(dev, PTR_ERR(pins), "panel pinctrl\n");
 -	ret = check_mux(p, 0);
++		return dev_err_probe(dev, ret, "AB1 edge monitoring\n");
 +	p->pins = devm_pinctrl_get(dev);
 +	if (IS_ERR(p->pins))
 +		return dev_err_probe(dev, PTR_ERR(p->pins), "panel pinctrl\n");

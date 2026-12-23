@@ -166,14 +166,21 @@ class Client:
         return self.request(path, body, f'multipart/form-data; boundary={boundary}')
 
 
-def wait_boot(vm, work, client, version, reboot=False, hardware=False):
+def wait_boot(vm, work, client, version, reboot=False, hardware=False, *,
+              expect_blocked_flash=False):
     deadline = time.monotonic() + 360
     console = work / 'serial.log'
     while time.monotonic() < deadline:
         if vm.poll() is not None:
             raise RuntimeError('QEMU exited before Redfish was ready')
         log = console.read_bytes() if console.exists() else b''
-        for failure in (*bootcheck.FAILURES, b'Flash update failed', b'kernel BUG'):
+        if expect_blocked_flash:
+            if (not hardware or not reboot or log.count(b'Flash update failed') != 1 or
+                    log.count(b'EPYCD8_UPDATE host not off or panel busy') != 1):
+                raise RuntimeError('Missing expected shutdown interlock rejection')
+        elif b'Flash update failed' in log:
+            raise RuntimeError('Guest reported Flash update failed')
+        for failure in (*bootcheck.FAILURES, b'kernel BUG'):
             if failure in log:
                 raise RuntimeError(f'Guest reported {failure.decode()}')
         if hardware:

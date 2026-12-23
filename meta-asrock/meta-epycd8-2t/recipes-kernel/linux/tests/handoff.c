@@ -23,7 +23,11 @@
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define dev_get_drvdata(d) ((d)->p)
 #define platform_get_drvdata(d) ((d)->p)
-#define sysfs_streq(a, b) (strcmp((a), (b)) == 0)
+static bool sysfs_streq(const char *a, const char *b)
+{
+    size_t len = strlen(b);
+    return !strncmp(a, b, len) && (!a[len] || !strcmp(a + len, "\n"));
+}
 #define sysfs_emit sprintf
 #define pr_err(...) ((void)0)
 #define DEVICE_ATTR_RO(name) struct device_attribute dev_attr_##name
@@ -119,6 +123,11 @@ static void cancel_delayed_work_sync(struct delayed_work *w) { delay = 0; }
 #define pr_warn(...) ((void)0)
 #define pr_info(...) ((void)0)
 typedef unsigned long long u64;
+typedef unsigned int atomic_t;
+#define atomic_inc(ptr) ((void)++*(ptr))
+#define atomic_read(ptr) (*(ptr))
+typedef int irqreturn_t;
+#define IRQ_HANDLED 1
 static u64 boottime;
 static struct regmap scu;
 struct pinctrl {};
@@ -185,7 +194,97 @@ static void scripted(int index, const int *values, int count)
 #define sequence(n, ...) scripted(n, (const int[]){__VA_ARGS__}, \
                                    sizeof((int[]){__VA_ARGS__}) / sizeof(int))
 
-static void ready(void) { assert(cooling_ready_store(&dev, NULL, "1", 1) == 1); }
+static void ready(void)
+{
+    char value[32];
+    int len = snprintf(value, sizeof(value), "%s %u",
+                       lines[4].value ? "running" : "standby", p.epoch);
+    assert(cooling_ready_store(&dev, NULL, value, len) == len);
+}
+
+static void check_permissions(void)
+{
+    char result[16];
+    // Physical start just after a standby grant, even before the interrupt.
+    for (int soft = 0; soft < 2; ++soft) {
+        init(false);
+        ready();
+        lines[4].value = 1;
+        boottime += NSEC_PER_SEC / 4;
+        assert(request(soft ? "soft-cycle" : "cycle") == -EAGAIN && !writes);
+        assert(cooling_ready_store(&dev, NULL, "standby 0", 9) == -EAGAIN);
+        ready();
+        lines[4].value = 0;
+        assert(request("on") == -EAGAIN && !writes);
+    }
+
+    // Both power-good edges can arrive during one supervisor sample.
+    init(false);
+    ready();
+    assert(power_edge(0, &p) == IRQ_HANDLED && power_edge(0, &p) == IRQ_HANDLED);
+    assert(power_epoch_show(&dev, NULL, result) == 2 && !strcmp(result, "2\n"));
+    assert(request("on") == -EAGAIN && !writes);
+    assert(cooling_ready_store(&dev, NULL, "standby 0", 9) < 0);
+    ready();
+    assert(cooling_ready_store(&dev, NULL, "1", 1) == -EINVAL);
+    assert(request("on") == -EAGAIN && !writes);
+    ready();
+    assert(request("on") == 2);
+    assert(cooling_ready_store(&dev, NULL, "standby 3", 9) == -EBUSY);
+    tick();
+    // The command itself consumed readiness although power never changed.
+    assert(request("on") == -EAGAIN && writes == 1);
+    assert(cooling_ready_store(&dev, NULL, "standby 2", 9) < 0);
+    lines[4].value = 1;
+    ready();
+    assert(request("soft-cycle") == 10);
+    tick();
+    assert(request("cycle") == -EAGAIN && writes == 2);
+    assert(request("soft-off") == 8);
+    tick();
+}
+
+static int update_lock(const char *value)
+{
+    return update_lock_store(&dev, NULL, value, strlen(value));
+}
+
+static void check_update_lock(void)
+{
+    init(false);
+    ready();
+    assert(update_lock("1\n") == 2 && p.updating);
+    assert(update_lock("1") == 1);
+    assert(update_lock("bad") == -EINVAL && p.updating);
+    assert(update_lock_store(&dev, NULL, "0\0x", 3) == -EINVAL && p.updating);
+    assert(cooling_ready_store(&dev, NULL, "standby 2", 9) == -EBUSY);
+    assert(request("on") == -EAGAIN && !writes);
+    lines[4].value = 1;
+    assert(update_lock("1") == -EAGAIN && p.updating);
+    assert(request("cycle") == -EAGAIN && request("soft-cycle") == -EAGAIN);
+    assert(!writes && request("soft-off") == 8);
+    lines[4].value = 0;
+    assert(update_lock("1") == -EBUSY && p.updating);
+    tick();
+    assert(update_lock("0") == 1 && !p.updating);
+    assert(request("on") == -EAGAIN && writes == 1);
+    sequence(4, 0, 1);
+    assert(update_lock("1") == -EAGAIN && !p.updating);
+    lines[4].value = -EIO;
+    assert(update_lock("1") == -EAGAIN && !p.updating);
+    lines[4].value = 0;
+    lines[0].value = 1;
+    assert(update_lock("1") == -EBUSY && !p.updating);
+    lines[0].value = 0;
+    p.fault = true;
+    assert(update_lock("1") == -EBUSY && !p.updating);
+    p.fault = false;
+    ready();
+    assert(request("on") == 2);
+    assert(update_lock("1") == -EBUSY && !p.updating);
+    tick();
+    idle();
+}
 
 static void hardware_checks(void)
 {
@@ -245,6 +344,8 @@ static void hardware_checks(void)
     assert(request("on") == 2);
     tick();
     lines[4].value = 1;
+    assert(request("soft-cycle") == -EAGAIN);
+    ready();
     assert(request("soft-cycle") == 10 && delay == HZ);
     tick();
     idle();
@@ -305,6 +406,8 @@ static void hardware_checks(void)
 int main(void)
 {
 #ifdef HARDWARE
+    check_permissions();
+    check_update_lock();
     hardware_checks();
 #endif
     for (int button = 0; button <= 1; button++) {

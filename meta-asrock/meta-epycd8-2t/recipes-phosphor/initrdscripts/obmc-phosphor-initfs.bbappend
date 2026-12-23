@@ -1,5 +1,6 @@
 FILESEXTRAPATHS:prepend:epycd8-2t := "${THISDIR}/${BPN}:"
 SRC_URI:append:epycd8-2t = "${@' file://0001-Skip-unchanged-EPYCD8-partitions.patch' if d.getVar('EPYCD8_NETWORK') == '1' else ''}"
+SRC_URI:append:epycd8-2t = "${@' file://0002-Interlock-EPYCD8-hardware-flash.patch' if d.getVar('EPYCD8_HARDWARE') == '1' else ''}"
 
 # Preserve the per-instance HTTPS identity alongside the existing user database.
 do_install:append:epycd8-2t() {

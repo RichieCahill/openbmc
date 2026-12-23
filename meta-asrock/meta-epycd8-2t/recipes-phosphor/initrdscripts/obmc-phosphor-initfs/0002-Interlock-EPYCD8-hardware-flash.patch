@@ -1,0 +1,102 @@
+From: EPYCD8-2T board port <epycd8-2t@localhost>
+Subject: [PATCH] Gate hardware flash writes on the panel and U-Boot approval
+
+The signed single-bank update leaves rwfs in place. Reject legacy
+firmware writes, retain the empty overlay reset trigger and revalidate
+bootloader approval before the first erase.
+
+Upstream-Status: Inappropriate [EPYCD8 hardware interlocks]
+---
+diff --git a/obmc-update.sh b/obmc-update.sh
+--- a/obmc-update.sh
++++ b/obmc-update.sh
+@@ -162,6 +162,16 @@
+ 	esac
+ done
+ 
++# Signed updates never alter rwfs. In particular, do not restore an older
++# whitelist copy over the persistent thermal trip marker.
++pending=/run/initramfs/pending
++if test "$image" = "$pending/image-"
++then
++	dosave=
++	dorestore=
++	checksize=y
++fi
++
+ if test "$dosave" = "y"
+ then
+ 	if test ! -d $upper -a -n "$rwfs"
+@@ -261,11 +271,45 @@
+ 	return 0
+ }
+ 
++# Only a complete authenticated pending set may change the bootloader,
++# kernel or SquashFS. An empty image-rwfs is also used by init at reset.
++epycd8_preflight() {
++	case "$unchanged" in
++	*" u-boot "*) ;;
++	*)
++		approval=$pending/approved-uboot
++		test -f "$approval" && test ! -L "$approval" || return 1
++		version=$(cat "$pending/release") || return 1
++		case "$version" in ''|*[!0-9.]*) return 1;; esac
++		hash=$(sha256sum "$pending/image-u-boot") || return 1
++		printf '%s %s\n' "$version" "${hash%% *}" | cmp -s - "$approval" || return 1
++		;;
++	esac
++}
++
++epycd8_off() {
++	panel=/sys/bus/platform/devices/epycd8-panel
++	test -f "$panel/update_lock" &&
++		printf '0\n' | cmp -s - "$panel/power_good" &&
++		printf '1\n' > "$panel/update_lock"
++}
++
+ if test -n "$doflash"
+ then
+-	if test "$image" = /run/initramfs/pending/image-
+-	then
++	if test "$image" = "$pending/image-"
++	then
++		exec 9>/run/initramfs/.epycd8.lock
++		flock -n 9 || exit 1
+ 		unchanged=$(epycd8_compare) || exit 1
++		if ! epycd8_preflight
++		then
++			echoerr "EPYCD8_UPDATE missing or invalid U-Boot approval"
++			exit 1
++		fi
++	elif test -n "$imglist" && { test "$imglist" != "${image}rwfs" || test -s "$imglist"; }
++	then
++		echoerr "EPYCD8_UPDATE refusing unstaged firmware"
++		exit 1
+ 	fi
+ 	for f in $imglist
+ 	do
+@@ -283,6 +327,13 @@
+ 			*" $part "*)
+ 				echo "EPYCD8_UPDATE unchanged $part" ;;
+ 			*)
++				# Repeat the debounced hardware interlock at the point
++				# of use, including before the last U-Boot write.
++				if ! epycd8_off
++				then
++					echoerr "EPYCD8_UPDATE host not off or panel busy"
++					exit 1
++				fi
+ 				if ! flashcp -v "$f" "/dev/$m"
+ 				then
+ 					echoerr "EPYCD8_UPDATE flash failed $part"
+@@ -293,8 +344,8 @@
+ 			rm "$f" || exit 1
+ 			continue
+ 		fi
+-		echo "Updating ${f#"$image"}..."
+-		flashcp -v "$f" "/dev/$m" && rm "$f"
++		echoerr "EPYCD8_UPDATE refusing unstaged firmware"
++		exit 1
+ 	done
+ fi
+ 

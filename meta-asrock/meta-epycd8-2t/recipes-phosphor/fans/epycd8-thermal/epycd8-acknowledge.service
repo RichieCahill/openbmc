@@ -1,0 +1,17 @@
+[Unit]
+Description=Acknowledge an inspected EPYCD8 overtemperature trip
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/epycd8-thermal --acknowledge
+ExecStart=@BINDIR@/systemctl restart epycd8-thermal.service
+TimeoutStartSec=15s
+TimeoutStopSec=3s
+StandardError=journal+console
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/obmc/epycd8-thermal /run/epycd8-thermal
+ProtectHome=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX

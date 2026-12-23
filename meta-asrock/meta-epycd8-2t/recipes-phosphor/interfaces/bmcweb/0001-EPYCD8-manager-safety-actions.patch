@@ -1,0 +1,35 @@
+From: EPYCD8-2T board port <epycd8-2t@localhost>
+Subject: [PATCH] redfish: expose EPYCD8 thermal and update controls
+
+The provisioned manager has no shell. Allow explicit maintenance actions
+using the same authorization as other manager configuration operations.
+
+Upstream-Status: Inappropriate [board-specific maintenance helpers]
+---
+--- a/redfish-core/lib/managers.hpp
++++ b/redfish-core/lib/managers.hpp
+@@ -9,6 +9,7 @@
+ #include "async_resp.hpp"
+ #include "dbus_singleton.hpp"
+ #include "dbus_utility.hpp"
++#include "epycd8_safety.hpp"
+ #include "error_messages.hpp"
+ #include "generated/enums/action_info.hpp"
+ #include "generated/enums/manager.hpp"
+@@ -763,6 +764,8 @@
+                                 managerId);
+     }
+ 
++    epycd8::describe(asyncResp->res.jsonValue, managerId);
++
+     // Manager.Reset (an action) can be many values, OpenBMC only
+     // supports BMC reboot.
+     nlohmann::json& managerReset =
+@@ -976,6 +979,7 @@
+ 
+ inline void requestRoutesManagerResetAction(App& app)
+ {
++    epycd8::requestRoutes(app);
+     BMCWEB_ROUTE(app, "/redfish/v1/Managers/<str>/Actions/Manager.Reset/")
+         .privileges(redfish::privileges::postManager)
+         .methods(boost::beast::http::verb::post)(

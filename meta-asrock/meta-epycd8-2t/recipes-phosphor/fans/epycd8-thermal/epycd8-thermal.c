@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-daemon.h>
 #include <time.h>
@@ -17,33 +18,37 @@
 #define PANEL "/sys/bus/platform/devices/epycd8-panel/"
 #define TACH "/sys/class/hwmon/hwmon*/epycd8_pwm_ok"
 #define CPU "/sys/bus/i2c/devices/1-002d/hwmon/hwmon*/temp23_label"
-#define TRIP "/run/epycd8-thermal/hot"
+#define STATE "/var/lib/obmc/epycd8-thermal"
+#define TRIP STATE "/hot"
+#define FAILED "/run/epycd8-thermal/failed"
 #define HOST "xyz.openbmc_project.State.Host"
 #define HOT_MC 95000
-#define REARM_MC 85000
+#define SHUTDOWN_MS 45000
+#define RECHECK_MS 5000
 #define SPINUP_MS 15000
 #define MAX_SAMPLE_MS 2000
 
 struct sample {
     int power, pwm, cpu;
+    uint64_t epoch;
     unsigned missing, slow; // Bit i corresponds to primary tach i.
 };
 
 struct policy {
     int power;
-    uint64_t since, previous;
-    unsigned hot, cool, clean;
-    bool latched;
+    uint64_t since, previous, epoch, deadline;
+    unsigned hot, clean, off;
+    bool latched, failed, confirmed;
 };
 
 enum fault {
     no_power_state = 1, no_pwm = 2, no_temp = 4, no_tach = 8, stalled = 16,
-    overtemp = 32, tripped = 64, stale = 128, no_panel = 256,
+    overtemp = 32, tripped = 64, stale = 128, no_panel = 256, shutdown_failed = 512,
 };
 
 struct decision {
     unsigned alarms;
-    bool ready, trip, clear;
+    bool ready, trip;
 };
 
 static uint64_t now_ms(void)
@@ -101,9 +106,20 @@ static int power_good(void)
     return number(AT_FDCWD, PANEL "power_good", 1);
 }
 
+static uint64_t power_epoch(void)
+{
+    char buf[16];
+    if (!read_line(AT_FDCWD, PANEL "power_epoch", buf, sizeof(buf)) ||
+        strspn(buf, "0123456789") != strlen(buf))
+        return UINT64_MAX;
+    unsigned long long value = strtoull(buf, NULL, 10);
+    return value > UINT32_MAX ? UINT64_MAX : value;
+}
+
 static struct sample read_sensors(void)
 {
-    struct sample s = {.power = power_good(), .cpu = -1};
+    struct sample s = {.epoch = power_epoch(), .cpu = -1};
+    s.power = power_good();
     const char *fans[] = {"fan1_input", "fan2_input", "fan3_input", "fan4_input"};
     int pwm = hwmon(TACH, "name", "aspeed_pwm_tacho");
     if (s.power == 1) {
@@ -125,7 +141,7 @@ static struct sample read_sensors(void)
     s.pwm = number(pwm, "epycd8_pwm_ok", 1);
     if (pwm >= 0)
         close(pwm);
-    if (s.power != power_good())
+    if (s.power != power_good() || s.epoch == UINT64_MAX || s.epoch != power_epoch())
         s.power = -1;
     return s;
 }
@@ -134,13 +150,14 @@ static struct decision evaluate(struct policy *p, struct sample s, uint64_t star
 {
     struct decision d = {0};
     bool expired = end - start > MAX_SAMPLE_MS;
-    if (expired || p->power != s.power || end - p->previous > 3000) {
-        p->hot = p->cool = p->clean = 0;
+    if (expired || p->power != s.power || p->epoch != s.epoch || end - p->previous > 3000) {
+        p->hot = p->off = p->clean = 0;
         if (p->power != s.power)
             p->since = end;
     }
     p->previous = end;
     p->power = s.power;
+    p->epoch = s.epoch;
     if (expired)
         d.alarms |= stale;
     if (s.power < 0)
@@ -163,14 +180,9 @@ static struct decision evaluate(struct policy *p, struct sample s, uint64_t star
     if (valid && s.cpu >= HOT_MC)
         d.alarms |= overtemp;
     p->hot = !p->latched && (d.alarms & overtemp) ? p->hot + 1 : 0;
-    p->cool = p->latched && valid && s.cpu < REARM_MC && !s.missing && !s.slow &&
-              s.pwm == 1 ? p->cool + 1 : 0;
     if (p->hot == 5) {
         p->latched = true;
         d.trip = true;
-    } else if (p->cool == 10) {
-        p->latched = false;
-        d.clear = true;
     }
     if (p->latched)
         d.alarms |= tripped;
@@ -185,16 +197,20 @@ static struct decision evaluate(struct policy *p, struct sample s, uint64_t star
     return d;
 }
 
-static bool lease(bool ready)
+static bool lease(bool ready, struct sample s)
 {
+    char value[32] = "0\n";
+    if (ready)
+        snprintf(value, sizeof(value), "%s %u\n", s.power ? "running" : "standby",
+                 (unsigned)s.epoch);
     int fd = open(PANEL "cooling_ready", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0)
         return false;
-    ssize_t n = write(fd, ready ? "1\n" : "0\n", 2);
-    return close(fd) == 0 && n == 2;
+    ssize_t n = write(fd, value, strlen(value));
+    return close(fd) == 0 && n == (ssize_t)strlen(value);
 }
 
-static void graceful_off(void)
+static bool graceful_off(void)
 {
     // The Host transition is graceful. The Chassis transition would cut power.
     sd_bus *bus = NULL;
@@ -208,30 +224,133 @@ static void graceful_off(void)
     sd_bus_unref(bus);
     fprintf(stderr, "<2>EPYCD8_THERMAL sustained CPU overtemperature, graceful Off %s\n",
             rc < 0 ? strerror(-rc) : "requested");
+    return rc >= 0;
 }
 
-static void update_latch(struct decision d)
+static bool exists(const char *path)
 {
-    if (d.clear && unlink(TRIP) && errno != ENOENT)
-        fprintf(stderr, "<3>EPYCD8_THERMAL cannot clear trip latch\n");
-    if (!d.trip)
-        return;
-    // Even a crash during the D-Bus call must not cause a second pulse.
+    struct stat st;
+    return !lstat(path, &st) || errno != ENOENT;
+}
+
+static bool sync_close(int fd)
+{
+    if (fd < 0)
+        return false;
+    int rc = fsync(fd);
+    return !close(fd) && !rc;
+}
+
+static bool sync_state(void)
+{
+    return sync_close(open(STATE, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW));
+}
+
+static bool claim_trip(void)
+{
+    // Persist the claim before the D-Bus call. Never send a second pulse
+    // after a timeout or a crash, even if the first call did not return.
     int fd = open(TRIP, O_CREAT | O_EXCL | O_CLOEXEC | O_WRONLY, 0600);
-    if (fd < 0 || close(fd)) {
-        fprintf(stderr, "<2>EPYCD8_THERMAL cannot claim trip, no automatic shutdown\n");
-        return;
-    }
-    if (power_good() == 1)
-        graceful_off();
-    else
-        fprintf(stderr, "<2>EPYCD8_THERMAL host power changed, no automatic shutdown\n");
+    return sync_close(fd) && sync_state();
 }
 
-int main(void)
+static void shutdown_alarm(struct policy *p, const char *reason)
 {
+    if (p->failed)
+        return;
+    p->failed = true;
+    fprintf(stderr, "<2>EPYCD8_THERMAL %s, check host and cooling immediately\n", reason);
+    int fd = open(FAILED, O_CREAT | O_CLOEXEC | O_WRONLY | O_NOFOLLOW, 0600);
+    if (fd < 0 || close(fd))
+        fprintf(stderr, "<2>EPYCD8_THERMAL cannot record shutdown alarm\n");
+}
+
+static struct policy initial_policy(void)
+{
+    bool failed = exists(FAILED);
+    return (struct policy){.power = -1, .failed = failed,
+                           .latched = failed || exists(TRIP) || access(STATE, X_OK)};
+}
+
+static void update_latch(struct policy *p, struct decision *d, struct sample s, uint64_t now)
+{
+    if (!p->latched)
+        return;
+    if (!p->deadline)
+        p->deadline = now + SHUTDOWN_MS;
+    if (d->trip) {
+        if (!claim_trip())
+            shutdown_alarm(p, "cannot claim trip, no automatic shutdown");
+        else if (power_good() != 1 || power_epoch() != s.epoch)
+            shutdown_alarm(p, "host power changed, no automatic shutdown");
+        else if (!graceful_off())
+            shutdown_alarm(p, "graceful shutdown request failed");
+    }
+    // A successful method call is not proof of shutdown. Require two
+    // fresh, stable off readings. Recheck if the host later starts again.
+    if (s.power == 0 && !(d->alarms & stale)) {
+        if (p->off < 2 && ++p->off == 2)
+            fprintf(stderr, "<5>EPYCD8_THERMAL host shutdown confirmed, trip retained\n");
+    } else {
+        p->off = 0;
+    }
+    // Taking the update lock changes the epoch even when AB1 stays low.
+    // Allow two new samples after a confirmed shutdown. Only another
+    // confirmed pair can renew this window. A live host alarms immediately.
+    if (p->off == 2) {
+        p->confirmed = true;
+        p->deadline = now + RECHECK_MS;
+    } else if (now >= p->deadline ||
+               (p->confirmed && s.power == 1 && !(d->alarms & stale))) {
+        shutdown_alarm(p, "host shutdown unconfirmed");
+    }
+    if (p->failed)
+        d->alarms |= shutdown_failed;
+}
+
+static bool acknowledge(void)
+{
+    // Operator must inspect cooling first. Never clear with an active
+    // host, missing feedback, a changed epoch, or an old standby sample.
+    struct stat st;
+    if (lstat(TRIP, &st) || !S_ISREG(st.st_mode))
+        return false;
     struct policy p = {.power = -1};
-    p.latched = access(TRIP, F_OK) == 0 || errno != ENOENT;
+    for (int i = 0; i < 2; ++i) {
+        if (i)
+            sleep(1);
+        uint64_t start = now_ms();
+        struct sample s = read_sensors();
+        struct decision d = evaluate(&p, s, start, now_ms());
+        if (s.power != 0 || d.alarms || (i && !d.ready))
+            return false;
+    }
+    if (power_good() != 0 || power_epoch() != p.epoch || !sync_state())
+        return false;
+    if (unlink(FAILED) && errno != ENOENT)
+        return false;
+    if (unlink(TRIP))
+        return false;
+    if (!sync_state()) {
+        claim_trip();
+        return false;
+    }
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && !strcmp(argv[1], "--acknowledge")) {
+        if (!acknowledge()) {
+            fprintf(stderr, "EPYCD8_THERMAL cannot acknowledge trip, verify host off and PWM health\n");
+            return EXIT_FAILURE;
+        }
+        fprintf(stderr, "EPYCD8_THERMAL trip acknowledged, restart epycd8-thermal.service\n");
+        return EXIT_SUCCESS;
+    }
+    if (argc != 1)
+        return EXIT_FAILURE;
+    struct policy p = initial_policy();
     int last_power = -2, last_pwm = -2;
     unsigned last_alarms = 0, last_fans = 0;
     bool last_ready = false;
@@ -241,11 +360,11 @@ int main(void)
         uint64_t start = now_ms();
         struct sample s = read_sensors();
         struct decision d = evaluate(&p, s, start, now_ms());
-        if (!lease(d.ready)) {
+        if (!lease(d.ready, s)) {
             d.alarms |= no_panel;
             d.ready = false;
         }
-        update_latch(d);
+        update_latch(&p, &d, s, now_ms());
         unsigned fans = (d.alarms & (no_tach | stalled)) ? s.slow | (s.missing << 4) : 0;
         if (last_power != s.power || last_pwm != s.pwm || last_ready != d.ready ||
             last_alarms != d.alarms || last_fans != fans) {

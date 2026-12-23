@@ -57,10 +57,17 @@ static uint64_t clock_ms;
 static struct decision poll_once(struct policy *p)
 {
     clock_ms += 1000;
-    struct decision d = evaluate(p, read_sensors(), clock_ms, clock_ms + 50);
-    assert(lease(d.ready));
-    assert(number(AT_FDCWD, PANEL "cooling_ready", 1) == d.ready);
-    update_latch(d);
+    struct sample s = read_sensors();
+    struct decision d = evaluate(p, s, clock_ms, clock_ms + 50);
+    put(PANEL "cooling_ready", ""); // Reset the fake sysfs transaction.
+    assert(lease(d.ready, s));
+    char buf[32], expected[32] = "0";
+    if (d.ready)
+        snprintf(expected, sizeof(expected), "%s %u", s.power ? "running" : "standby",
+                 (unsigned)s.epoch);
+    assert(read_line(AT_FDCWD, PANEL "cooling_ready", buf, sizeof(buf)));
+    assert(!strcmp(buf, expected));
+    update_latch(p, &d, s, clock_ms + 50);
     return d;
 }
 
@@ -68,7 +75,8 @@ static void check_standby(void)
 {
     struct policy p = {.power = -1};
     put(PANEL "power_good", "0\n");
-    assert(!lease(true));
+    put(PANEL "power_epoch", "0\n");
+    assert(!lease(true, read_sensors()));
     put(PANEL "cooling_ready", "0\n");
     put(FAN "name", "aspeed_pwm_tacho\n");
     put(FAN "pwm1", "255\n");
@@ -77,6 +85,12 @@ static void check_standby(void)
     put(FAN "epycd8_pwm_ok", "1\n");
     assert(!poll_once(&p).ready);
     assert(poll_once(&p).ready); // Off, fan and CPU rails may be unpowered.
+    put(PANEL "power_epoch", "4294967295\n");
+    assert(!poll_once(&p).ready && poll_once(&p).ready);
+    put(PANEL "power_epoch", "4294967296\n");
+    assert(poll_once(&p).alarms == no_power_state);
+    put(PANEL "power_epoch", "225\n");
+    assert(!poll_once(&p).ready && poll_once(&p).ready);
     put(OTHER, "1\n");
     assert(poll_once(&p).alarms == no_pwm);
     assert(!unlink(OTHER));
@@ -156,34 +170,80 @@ static void check_shutdown(void)
     d = poll_once(&p);
     assert(!d.ready && d.trip && d.alarms == (overtemp | tripped));
     assert(calls == 1 && !access(TRIP, F_OK));
-    update_latch(d); // A competing attempt cannot duplicate a pulse.
-    p = (struct policy){.power = -1, .latched = !access(TRIP, F_OK)};
+    assert(!claim_trip()); // A second instance cannot claim the same trip.
+    p = initial_policy(); // Worker or BMC restart, with empty runtime directory.
+    assert(p.latched && !p.failed && !acknowledge());
     for (int i = 0; i < 8; ++i)
         assert(!poll_once(&p).trip && calls == 1);
     put(PANEL "power_good", "0\n");
     assert(poll_once(&p).alarms == tripped && !poll_once(&p).ready);
+    assert(p.off == 2);
+    for (int i = 0; i < 50; ++i)
+        assert(poll_once(&p).alarms == tripped);
+    assert(!exists(FAILED));
+    put(PANEL "power_epoch", "226\n"); // Update lock invalidates the sample.
+    assert(poll_once(&p).alarms == tripped && p.off == 1);
+    assert(poll_once(&p).alarms == tripped && p.off == 2);
+    put(PANEL "power_good", "?\n"); // No permanent alarm on one missed read.
+    assert(poll_once(&p).alarms == (tripped | no_power_state));
+    put(PANEL "power_good", "0\n");
+    assert(poll_once(&p).alarms == tripped && poll_once(&p).alarms == tripped);
+    assert(!exists(FAILED));
     put(PANEL "power_good", "1\n");
-    put(TEMP "temp23_input", "85000\n");
+    put(TEMP "temp23_input", "50125\n");
     for (int i = 0; i < 10; ++i)
-        assert(poll_once(&p).alarms == tripped);
-    put(TEMP "temp23_input", "84875\n");
-    for (int i = 0; i < 9; ++i)
-        assert(poll_once(&p).alarms == tripped);
+        assert(poll_once(&p).alarms == (tripped | shutdown_failed));
+    assert(exists(TRIP) && exists(FAILED));
+    assert(!acknowledge() && calls == 1);
+    put(PANEL "power_good", "0\n");
     put(FAN "epycd8_pwm_ok", "0\n");
-    assert(poll_once(&p).alarms == (tripped | no_pwm));
+    assert(!acknowledge() && exists(TRIP));
     put(FAN "epycd8_pwm_ok", "1\n");
-    for (int i = 0; i < 9; ++i)
-        assert(poll_once(&p).alarms == tripped);
-    assert(poll_once(&p).clear && access(TRIP, F_OK) && errno == ENOENT);
-    assert(poll_once(&p).ready);
-    put(PANEL "power_good", "0\n"); // State changed just before dispatch.
-    update_latch(d);
-    assert(calls == 1 && !unlink(TRIP));
+    assert(acknowledge() && !exists(TRIP) && !exists(FAILED));
+    assert(!acknowledge());
+    assert(!poll_once(&p).ready); // No implicit in-memory restart.
+    p = initial_policy();
+    assert(!p.latched && !poll_once(&p).ready && poll_once(&p).ready);
+
+    // Host is still running 45 seconds after a previous trip. Raise
+    // a critical alarm without replaying the original request.
+    assert(claim_trip());
     put(PANEL "power_good", "1\n");
+    p = initial_policy();
+    for (int i = 0; i < 45; ++i)
+        assert(poll_once(&p).alarms == tripped);
+    assert(poll_once(&p).alarms == (tripped | shutdown_failed));
+    assert(calls == 1 && exists(TRIP) && exists(FAILED));
+    assert(!unlink(FAILED) && !unlink(TRIP));
+
+    // Lost feedback cannot extend the recheck window indefinitely.
+    assert(claim_trip());
+    put(PANEL "power_good", "0\n");
+    p = initial_policy();
+    assert(poll_once(&p).alarms == tripped && poll_once(&p).alarms == tripped);
+    put(PANEL "power_good", "?\n");
+    for (int i = 0; i < 4; ++i)
+        assert(poll_once(&p).alarms == (tripped | no_power_state));
+    assert(poll_once(&p).alarms == (tripped | no_power_state | shutdown_failed));
+    assert(calls == 1 && !unlink(FAILED) && !unlink(TRIP));
+    put(PANEL "power_good", "1\n");
+
+    // A changed power state at dispatch, a timeout and a competing
+    // attempt all withhold permission without retrying a power pulse.
+    struct sample s = read_sensors();
+    p = (struct policy){.latched = true};
+    put(PANEL "power_good", "0\n");
+    update_latch(&p, &d, s, clock_ms);
+    assert(calls == 1 && p.failed && !unlink(TRIP) && !unlink(FAILED));
+    put(PANEL "power_good", "1\n");
+    p = (struct policy){.latched = true};
     result = -ETIMEDOUT;
-    update_latch(d);
-    update_latch(d);
-    assert(calls == 2 && !access(TRIP, F_OK));
+    update_latch(&p, &d, s, clock_ms);
+    assert(calls == 2 && p.failed && exists(TRIP));
+    assert(!unlink(FAILED));
+    p = initial_policy();
+    update_latch(&p, &d, s, clock_ms);
+    assert(calls == 2 && p.failed && exists(TRIP) && exists(FAILED));
 }
 
 int main(void)

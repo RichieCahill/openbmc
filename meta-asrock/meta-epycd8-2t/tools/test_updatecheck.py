@@ -103,6 +103,7 @@ class UpdateCheckTests(unittest.TestCase):
             if version == b'1.0.0':
                 result = updatecheck.check(self.archive, self.trusted, 'hardware')
                 self.assertEqual(result['version'], '1.0.0')
+                self.assertEqual(result['uboot_sha256'], sha256(files['image-u-boot']).hexdigest())
             else:
                 with self.assertRaisesRegex(ValueError, 'hardware release'):
                     updatecheck.check(self.archive, self.trusted, 'hardware')

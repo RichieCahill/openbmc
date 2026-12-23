@@ -10,16 +10,28 @@ status read can take up to five samples to settle. A command fails on any
 change or read error during its initial three samples. The driver checks AB1
 again after disconnecting the button and before driving the output.
 
-The thermal supervisor renews a four-second permission to start the host
-through the panel's write-only `cooling_ready` attribute. It starts cleared.
-A zero, a malformed value, or expiry withdraws permission. This applies to
-remote starts, automatic AC power restoration and both phases of a power
-cycle. If cooling is unavailable before a cycle, the running host stays on.
-If it is unavailable at restart, the host stays off. A rejected start is
-not queued for later. After resolving the fault, check host state and issue
-a fresh request if needed. Graceful shutdown, forced shutdown and reset
-remain available without cooling permission, subject to the usual button,
-routing and power-good checks.
+The [thermal supervisor](../fans/README.md#hardware-supervisor) writes
+a single-use permission to the panel's write-only `cooling_ready` attribute
+after two clean samples. Each grant expires after four seconds. A standby
+grant can start the host, including automatic AC power restoration. Only
+a running grant can begin a cycle. It requires healthy tachometers and a
+valid CPU temperature. If cooling is unavailable before a cycle, the running
+host stays on. If it is unavailable at restart, the host stays off.
+
+The driver counts both edges of AB1 in `power_epoch`. Each grant includes
+the sampled epoch and state. A change, remote pulse, update lock operation,
+malformed grant or explicit revocation invalidates earlier permission.
+The driver rechecks the state and epoch before asserting the output.
+This also covers a physical start just after a standby sample. If AB1
+interrupt registration fails, the panel driver cannot bind. No command is
+queued for later. Check the fault and issue a new request once resolved.
+
+The [updater](../flash/README.md) acquires `update_lock` only when power
+is stably off and the panel is idle. It blocks new grants, starts and
+cycles while an update is pending. The shutdown updater rechecks the
+panel before every changed partition. Graceful shutdown, forced shutdown
+and reset remain available subject to the usual power, routing and button
+checks. Physical buttons bypass these software interlocks.
 
 At startup, already routed buttons stay connected. After a remote pulse,
 the driver releases the output before checking the physical button. It
@@ -29,7 +41,7 @@ rechecks it after 100 ms, without repeating the pulse. The kernel logs
 `EPYCD8_PANEL waiting for released buttons` and then `EPYCD8_PANEL ready`
 on recovery. A routing or release fault blocks further remote pulses.
 
-Physical buttons bypass the cooling check. A press while disconnected may
+A press while disconnected may
 be missed, and a persistent input fault can keep that pair disconnected.
 Software checks cannot rule out a button changing after the last sample,
 a BMC hang during a pulse, or an electrical fault. Verify pass-through,

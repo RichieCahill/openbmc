@@ -34,10 +34,11 @@ signed updates. The following protections apply together.
    `EPYCD8_2T`. Physical sensor routes remain candidates. The DIMM mux
    wiring and temperature readings are still unverified.
 2. [Cooling readiness](recipes-phosphor/fans/README.md#hardware-supervisor)
-   expires after four seconds. Remote and automatic starts require two
-   good samples of PWM0–3 register settings while the host is off. Fan
+   is single-use, expires after four seconds and becomes invalid when
+   power changes. Starts require two good samples of PWM0–3 settings,
+   reset state and pin routing while the host is off. Fan
    headers may be unpowered then. While running, primary tachs and CPU
-   temperature must also be healthy. A cycle checks both phases.
+   temperature must also be healthy. A cycle needs fresh checks for each phase.
    Physical buttons bypass this interlock. Controller settings cannot
    prove airflow.
 3. The [panel driver](recipes-phosphor/chassis/README.md) checks power-good
@@ -48,7 +49,11 @@ signed updates. The following protections apply together.
    of spin-up. Five consecutive valid CPU readings at or above 95 °C
    trigger one graceful shutdown request. Missing readings alone do not
    shut down the host. The host OS can ignore the request. The kernel
-   continues to request full duty. Maintain independent cooling.
+   continues to request full duty. The trip remains on writable flash
+   through reboot and normal updates until an operator inspects cooling
+   and [acknowledges the trip](recipes-phosphor/interfaces/README.md).
+   The [separate Linux watchdog](host/README.md) runs on the EPYC host
+   and needs its own installation. Maintain independent cooling.
 5. A valid dedicated MAC takes priority. If the environment and EEPROM
    cannot supply one, U-Boot signals Linux to select a locally administered
    address generated once per private image. The link file is retained by
@@ -56,7 +61,10 @@ signed updates. The following protections apply together.
 6. The [updater](recipes-phosphor/flash/README.md) checks the signature,
    `org.openbmc.EPYCD8.Hardware.Static32V1` and a strictly increasing
    numeric `X.Y.Z` release against the running read-only filesystem.
-   Direct writes bypass the updater. There is no second bank.
+   The new updater requires a stable host-off signal before staging and
+   again before each erase. A changed bootloader requires a separate
+   administrator approval tied to its version and SHA-256. Direct writes
+   bypass the updater. There is no second bank.
 7. The web and Redfish administrator starts with an individual password.
    Five PAM failures within five minutes lock the account for 60 seconds.
    An independent [LANplus limit](recipes-phosphor/ipmi/README.md) counts
@@ -68,10 +76,12 @@ signed updates. The following protections apply together.
 ### Build and check in a VM
 
 Use a fresh build directory with the same dependencies as the
-[board lab](#board-lab). Create a dedicated signing key once, protect it
-offline, and reuse that hardware key for subsequent releases. Pin its public
-half independently. Never share a key with any lab profile. The example
-creates two disposable versions to exercise the updater.
+[board lab](#board-lab). The example creates a disposable key and two
+versions of the current source to exercise the updater. Version 1.5.99 is
+only a test fixture. Previously built 1.6.3 lacks the new interlocks.
+For real releases, protect a dedicated hardware key offline and reuse it
+for subsequent releases. Pin its public half independently. Never share
+the hardware key with a lab profile.
 
 ```bash
 layer="$PWD/meta-asrock/meta-epycd8-2t"
@@ -81,7 +91,7 @@ chmod 600 "$trial/Hardware.priv"
 key="$trial/Hardware.pem"
 openssl pkey -in "$trial/Hardware.priv" -pubout -out "$key"
 . setup epycd8-2t "$trial/build"
-for version in 1.6.2 1.6.3; do
+for version in 1.5.99 1.6.4; do
     cat >conf/hardware.conf <<CONFIG
 EPYCD8_HARDWARE = "1"
 SIGNING_KEY = "$trial/Hardware.priv"
@@ -90,8 +100,8 @@ CONFIG
     bitbake -R conf/hardware.conf obmc-phosphor-image || break
     cp -a tmp/deploy/images/epycd8-2t "$trial/$version"
 done
-first="$trial/1.6.2"
-latest="$trial/1.6.3"
+first="$trial/1.5.99"
+latest="$trial/1.6.4"
 archive=obmc-phosphor-image-epycd8-2t.static.mtd.tar
 python3 -B "$layer/tools/sizecheck.py" "$latest"
 bash "$layer/recipes-kernel/linux/check-dtb.sh" --hardware "$latest/aspeed-bmc-asrock-epycd8-2t.dtb"
@@ -101,6 +111,10 @@ python3 -B "$check" "$latest" "$key" --hardware
 python3 -B "$check" "$first" "$key" --hardware --eeprom absent --update "$latest/$archive"
 python3 -B "$check" "$latest" "$key" --hardware --update "$first/$archive"
 python3 -B "$check" "$first" "$key" --hardware --update "$latest/$archive" --reject-test
+for test in running late-start cancel boot-blocked boot-approved trip actions; do
+    python3 -B "$layer/tools/safetycheck.py" "$first/$archive" \
+        "$latest/$archive" "$key" "$test" || break
+done
 ```
 
 The VM uses a private network namespace, generated credentials and

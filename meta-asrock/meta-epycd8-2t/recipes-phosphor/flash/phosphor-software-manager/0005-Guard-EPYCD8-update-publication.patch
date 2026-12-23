@@ -1,0 +1,91 @@
+From: EPYCD8-2T board port <epycd8-2t@localhost>
+Subject: [PATCH] Publish hardware updates only after panel and bootloader checks
+
+Use the same serialized helper for either activation path, before reporting
+success or allowing an immediate BMC reboot. No unguarded MTD helper on
+the single-flash hardware profile.
+
+Upstream-Status: Inappropriate [EPYCD8 static hardware policy]
+---
+diff --git a/bmc/static/flash.cpp b/bmc/static/flash.cpp
+--- a/bmc/static/flash.cpp
++++ b/bmc/static/flash.cpp
+@@ -5,7 +5,7 @@
+ #include "activation.hpp"
+ #include "images.hpp"
+ #include "item_updater.hpp"
+-#include "software_utils.hpp"
++#include "epycd8-release.hpp"
+ 
+ #include <phosphor-logging/lg2.hpp>
+ 
+@@ -14,7 +14,6 @@
+ 
+ namespace
+ {
+-constexpr auto PATH_INITRAMFS = "/run/initramfs";
+ constexpr auto FLASH_ALT_SERVICE_TMPL = "obmc-flash-bmc-alt@";
+ } // namespace
+ 
+@@ -33,33 +32,19 @@
+ void Activation::flashWrite()
+ {
+ #ifdef BMC_STATIC_DUAL_IMAGE
+-    if (parent.runningImageSlot != 0)
++#error "EPYCD8 requires the single-flash static layout"
++#endif
++    // utils::execute builds a shell command. Pass only a canonical
++    // authenticated release and the locally generated eight-digit hex ID.
++    const auto version = parent.versions.at(versionId)->version();
++    if (!epycd8::parseRelease(version) || versionId.size() != 8 ||
++        versionId.find_first_not_of("0123456789abcdef") != std::string::npos ||
++        ::utils::execute("/usr/libexec/epycd8-stage", "publish", version.c_str(),
++                         versionId.c_str()).first != 0)
+     {
+-        // It's running on the secondary chip, update the primary one
+-        info("Flashing primary flash from secondary, id: {ID}", "ID",
+-             versionId);
+-        auto method = bus.new_method_call(SYSTEMD_BUSNAME, SYSTEMD_PATH,
+-                                          SYSTEMD_INTERFACE, "StartUnit");
+-        auto serviceFile = FLASH_ALT_SERVICE_TMPL + versionId + ".service";
+-        method.append(serviceFile, "replace");
+-        bus.call_noreply(method);
+-        return;
++        throw fs::filesystem_error("EPYCD8 update guard refused publication",
++                                   std::make_error_code(std::errc::operation_not_permitted));
+     }
+-#endif
+-    // Only a complete, signed partition set may be visible at shutdown.
+-    // Renaming within /run publishes all four files in one operation.
+-    // A second upload cannot overwrite an already staged directory.
+-    const fs::path dir(PATH_INITRAMFS);
+-    const auto source = fs::path(IMG_UPLOAD_DIR) / versionId;
+-    const auto staging = dir / ".staging";
+-    fs::remove_all(staging);
+-    fs::create_directory(staging);
+-    phosphor::software::utils::RemovablePath cleanup(staging);
+-    for (const auto& part : bmcImages)
+-    {
+-        fs::copy_file(source / part, staging / part);
+-    }
+-    fs::rename(staging, dir / "pending");
+ }
+ 
+ void Activation::onStateChanges([[maybe_unused]] sdbusplus::message_t& msg)
+diff --git a/bmc/obmc-flash-bmc b/bmc/obmc-flash-bmc
+--- a/bmc/obmc-flash-bmc
++++ b/bmc/obmc-flash-bmc
+@@ -672,6 +672,13 @@
+     fi
+ }
+ 
++# This single-bank board only uses environment and reboot guard commands.
++# Never let the generic alternate-layout helpers write a hardware image.
++case "$1" in
++    ubisetenv|rebootguardenable|rebootguarddisable) ;;
++    *) echo "Use the authenticated EPYCD8 static updater" >&2; exit 1 ;;
++esac
++
+ case "$1" in
+     mtduboot)
+         reqmtd="$2"

@@ -1,0 +1,124 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Serialized admin actions and publication of authenticated split images.
+set -eu
+umask 077
+export LC_ALL=C
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+dir=/run/initramfs
+panel=/sys/bus/platform/devices/epycd8-panel
+pending=$dir/pending
+stage=$dir/.staging
+approval=$dir/.approve-uboot
+fail() { echo "EPYCD8_UPDATE $*" >&2; exit 1; }
+
+test "$(id -u)" = 0 || fail "root required"
+exec 9>"$dir/.epycd8.lock"
+flock -n 9 || fail "another update action is in progress"
+
+# Withdraw the entire set atomically before allowing remote starts again.
+# This also recovers a lock left behind by a terminated publisher.
+if test "$#" = 1 && test "$1" = cancel
+then
+	rm -f "$approval"
+	rm -rf "$dir/.cancelled"
+	if test -d "$pending"; then mv -T "$pending" "$dir/.cancelled"; fi
+	test ! -e "$pending" || fail "cannot withdraw pending update"
+	test -f "$panel/update_lock" && printf '0\n' > "$panel/update_lock" ||
+		fail "cannot release update lock"
+	rm -rf "$dir/.cancelled"
+	exit 0
+fi
+
+test ! -e "$pending" || fail "update already pending"
+host_off() {
+	printf '0\n' | cmp -s - "$panel/power_good" || fail "host power is not confirmed off"
+}
+host_off
+
+# The hardware release grammar matches epycd8-release.hpp. BusyBox awk
+# uses doubles, which represent all unsigned 32-bit components exactly.
+newer() {
+	awk -v target="$1" '
+	function parse(s, a,   i) {
+		if (split(s, a, /[.]/) != 3) return 0
+		for (i=1; i<=3; i++)
+			if (a[i] !~ /^(0|[1-9][0-9]*)$/ || length(a[i]) > 10 ||
+			    a[i]+0 > 4294967295) return 0
+		return 1
+	}
+	/^VERSION_ID=/ { n++; current = substr($0, 12) }
+	END {
+		if (n != 1 || !parse(current, c) || !parse(target, t)) exit 1
+		for (i=1; i<=3; i++)
+			if (t[i]+0 != c[i]+0) exit (t[i]+0 > c[i]+0 ? 0 : 1)
+		exit 1
+	}' "$dir/ro/usr/lib/os-release"
+}
+
+test "$#" = 3 || fail "expected action and two arguments"
+version=$2
+case "$version" in ''|*[!0-9.]*) fail "invalid version";; esac
+test "${#version}" -le 32 && newer "$version" || fail "expected a newer release"
+case "$1" in
+approve-uboot)
+	case "$3" in *[!0-9a-f]*) fail "invalid digest";; esac
+	test "${#3}" -eq 64 || fail "invalid digest length"
+	host_off
+	printf '%s %s\n' "$version" "$3" > "$approval.new"
+	mv -T "$approval.new" "$approval"
+	exit 0 ;;
+publish)
+	# Only the authenticated static updater invokes this private entry point.
+	test "$0" = /usr/libexec/epycd8-stage || fail "invalid entry point"
+	case "$3" in *[!0-9a-f]*) fail "invalid image id";; esac
+	test "${#3}" -eq 8 || fail "invalid image id length" ;;
+*) fail "unknown action" ;;
+esac
+
+locked=
+cleanup() {
+	# Never unlock an already published set, even after a signal during mv.
+	if test -n "$locked" && test ! -e "$pending"
+	then
+		printf '0\n' > "$panel/update_lock" || echo "EPYCD8_UPDATE unlock failed" >&2
+	fi
+	rm -rf "$stage"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+rm -rf "$stage"
+mkdir "$stage"
+for part in kernel rofs rwfs u-boot
+do
+	file=/tmp/images/$3/image-$part
+	test -f "$file" && test ! -L "$file" || fail "invalid $part"
+	cp "$file" "$stage/image-$part"
+done
+printf '%s\n' "$version" > "$stage/release"
+# Exactly one named partition, with the full expected read range.
+m=$(grep -xl u-boot /sys/class/mtd/mtd*/name) || fail "missing U-Boot partition"
+case "$m" in *'
+'*) fail "ambiguous U-Boot partition";; esac
+m=${m%/name}
+boot=$stage/image-u-boot
+bytes=$(stat -c %s "$boot")
+test "$bytes" -gt 0 && test "$bytes" -le "$(cat "$m/size")" || fail "invalid U-Boot length"
+if cmp -s -n "$bytes" "$boot" "/dev/${m##*/}"
+then
+	rm -f "$approval"
+else
+	test "$?" = 1 || fail "cannot compare U-Boot"
+	hash=$(sha256sum "$boot")
+	test -f "$approval" && test ! -L "$approval" &&
+		printf '%s %s\n' "$version" "${hash%% *}" | cmp -s - "$approval" ||
+		fail "changed U-Boot requires separate approval for this release and digest"
+	mv -T "$approval" "$stage/approved-uboot"
+fi
+
+host_off
+test -f "$panel/update_lock" || fail "no update interlock"
+locked=1
+printf '1\n' > "$panel/update_lock" || fail "host not off or panel busy"
+mv -T "$stage" "$pending"
+

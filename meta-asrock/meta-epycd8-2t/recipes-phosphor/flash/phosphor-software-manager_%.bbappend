@@ -9,6 +9,8 @@ SRC_URI:append:epycd8-2t = "${@d.getVar('EPYCD8_UPDATE_PATCHES') if d.getVar('EP
 
 EPYCD8_HARDWARE_UPDATE_PATCHES = " \
     file://0004-Require-newer-EPYCD8-hardware-releases.patch \
+    file://0005-Guard-EPYCD8-update-publication.patch \
+    file://epycd8-update \
     file://epycd8-release.hpp \
 "
 SRC_URI:append:epycd8-2t = "${@d.getVar('EPYCD8_HARDWARE_UPDATE_PATCHES') if d.getVar('EPYCD8_HARDWARE') == '1' else ''}"
@@ -24,3 +26,12 @@ do_configure:prepend:epycd8-2t() {
             bbfatal "Missing EPYCD8 update profile check"
     fi
 }
+
+do_install:append:epycd8-2t() {
+    if [ "${EPYCD8_HARDWARE}" = 1 ]; then
+        install -D -m 0755 "${UNPACKDIR}/epycd8-update" "${D}${bindir}/epycd8-update"
+        ln -s ../bin/epycd8-update "${D}${libexecdir}/epycd8-stage"
+    fi
+}
+FILES:${PN}-updater:append:epycd8-2t = " ${bindir}/epycd8-update ${libexecdir}/epycd8-stage"
+RDEPENDS:${PN}-updater:append:epycd8-2t = "${@' util-linux-flock' if d.getVar('EPYCD8_HARDWARE') == '1' else ''}"
